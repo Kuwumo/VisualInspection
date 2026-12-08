@@ -1,4 +1,4 @@
-# VICore 动态库包含核心入口、工程管理和 SQLite 工程文件读写。
+# VICore 动态库包含核心入口、变量类型、工程管理和 SQLite 工程文件读写。
 # 将头文件列入目标，便于在 Visual Studio 等 IDE 中查看模块结构。
 add_library(VICore SHARED
     VICore.cpp
@@ -8,6 +8,9 @@ add_library(VICore SHARED
     VIProjectManager.h
     VIProjectStorage.cpp
     VIProjectStorage.h
+    VIType.h
+    VIVariant.cpp
+    VIVariant.h
 )
 # 对使用公开头文件的目标传递 C++17 要求。版本宏仅用于编译 VICore。
 target_compile_features(VICore PUBLIC cxx_std_17)
