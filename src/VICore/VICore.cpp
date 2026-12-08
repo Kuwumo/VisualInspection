@@ -1,3 +1,6 @@
+﻿// 作者：YJ
+// 修改时间：2026-12-08
+
 #include "VICore.h"
 
 namespace vi::core {
