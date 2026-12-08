@@ -1,3 +1,7 @@
+// 作者：YJ
+// 修改时间：2026-12-08 13:29（UTC+08:00）
+// 版本：0.0.1.0
+
 #pragma once
 
 #include "vilog_export.h"
