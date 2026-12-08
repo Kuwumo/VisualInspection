@@ -36,6 +36,30 @@ Release 可执行文件生成在 `dist/release/`，Debug 可执行文件生成�
 
 两个模块的动态库与对应配置的可执行文件同目录。在 Windows 上，spdlog DLL 也位于该目录，两个模块的导入库 `VICore.lib` 和 `VILog.lib` 位于各模块对应的构建子目录。
 
+## VICore 工程管理
+
+`VIProjectManager` 管理一个当前工程。新建、改名和节点编辑先作用于内存。首次保存时将 `.vipro` 路径传给 `saveProject(path)`，后续可用 `saveProject()` 保存到当前路径。每个 `.vipro` 文件是一个 SQLite3 数据库，工程信息和按顺序排列的节点在同一个事务中提交。
+
+```cpp
+#include "VICore/VIProjectManager.h"
+
+void createInspectionProject() {
+    vi::core::VIProjectManager manager;
+    manager.createProject("Inspection");
+    manager.addNode({"capture", "Camera", "source"});
+    manager.saveProject("inspection.vipro");
+    manager.closeProject();
+
+    manager.openProject("inspection.vipro");
+    manager.updateNode({"capture", "Line camera", "source"});
+    manager.saveProject();
+}
+```
+
+节点通过唯一 ID 添加、修改和删除。`currentProject()` 可查看当前工程，`hasUnsavedChanges()` 可用于提示保存。有未保存修改时，先保存或调用 `closeProject(true)` 放弃修改，再切换工程。
+
+启用 VICore 时，CMake 使用 C 编译器构建 `deps/sqlite3/` 内的 SQLite3 源码，并将其静态链接到 VICore。
+
 ## VILog 使用
 
 将 `src/VILog/vilog.conf` 复制到程序的工作目录，并在业务入口创建一个供各线程共用的日志实例。同一个日志文件由一个实例管理滚动。
