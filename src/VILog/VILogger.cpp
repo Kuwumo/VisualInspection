@@ -8,6 +8,7 @@
 #include <spdlog/sinks/stdout_color_sinks.h>
 
 #include <array>
+#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
@@ -15,6 +16,7 @@
 #include <ctime>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -26,10 +28,15 @@
 
 namespace vi::log {
 namespace {
+// 每个 VILogger 实例拥有独立的异步队列和配置监视线程。
 constexpr std::size_t queueCapacity = 8192;
 constexpr auto reloadInterval = std::chrono::seconds(1);
+
+// 格式依次为本地时间（含毫秒）、级别、调用线程 ID、源文件名、行号和消息。
+// %^ 和 %$ 标记终端颜色范围，%s 只保留源文件的基本名称。
 constexpr auto logPattern = "[%Y-%m-%d %H:%M:%S.%e] [%^%l%$] [thread %t] [%s:%#] %v";
 
+// 两张表按公开枚举 Level 的顺序排列，同一索引对应配置名称和 spdlog 级别。
 constexpr std::array levelNames{
     std::string_view{"trace"}, std::string_view{"debug"}, std::string_view{"info"},
     std::string_view{"warn"}, std::string_view{"err"}, std::string_view{"critical"}
@@ -41,6 +48,7 @@ constexpr std::array spdlogLevels{
 
 enum class DirectoryRoll { off, day, hour };
 
+// 每次解析都从默认值开始。maxBytes 统一存储字节数，maxFiles 只计滚动备份。
 struct Settings {
     spdlog::level::level_enum level = spdlog::level::info;
     bool console = true;
@@ -59,6 +67,7 @@ std::string_view trim(std::string_view text) {
 }
 
 std::string readConfig(const std::filesystem::path& path) {
+    // 用二进制模式读取完整内容，监视线程据此判断配置文本是否变化。
     std::ifstream file(path, std::ios::binary);
     if (!file) {
         throw std::runtime_error("cannot open VILog configuration");
@@ -96,18 +105,48 @@ std::size_t parsePositive(std::string_view value) {
     std::size_t number = 0;
     const auto end = value.data() + value.size();
     const auto result = std::from_chars(value.data(), end, number);
+    // 要求整个字段都是可表示的正整数，避免把部分内容当成合法数值。
     if (result.ec != std::errc{} || result.ptr != end || number == 0) {
         throw std::invalid_argument("expected a positive integer");
     }
     return number;
 }
 
+std::size_t parseFileSize(std::string_view value) {
+    // 拆分数字和单位。单位前允许空白，纯数字和 B 均表示字节。
+    const auto digits = value.substr(0, value.find_first_not_of("0123456789"));
+    const auto size = parsePositive(digits);
+    std::string unit(trim(value.substr(digits.size())));
+    for (char& character : unit) {
+        character = static_cast<char>(std::toupper(static_cast<unsigned char>(character)));
+    }
+
+    std::size_t bytesPerUnit = 1;
+    if (unit == "K" || unit == "KB") {
+        bytesPerUnit = 1024;
+    } else if (unit == "M" || unit == "MB") {
+        bytesPerUnit = 1024 * 1024;
+    } else if (unit == "G" || unit == "GB") {
+        bytesPerUnit = 1024 * 1024 * 1024;
+    } else if (!unit.empty() && unit != "B") {
+        throw std::invalid_argument("max_bytes unit must be B, K, KB, M, MB, G or GB");
+    }
+
+    // 先检查乘法上限，再按 1024 的幂换算为字节。
+    if (size > std::numeric_limits<std::size_t>::max() / bytesPerUnit) {
+        throw std::invalid_argument("max_bytes exceeds the supported range");
+    }
+    return size * bytesPerUnit;
+}
+
 Settings parseConfig(const std::string& text, const std::filesystem::path& configDirectory) {
+    // 先解析出一份完整候选配置，校验通过后由调用方应用。
     Settings settings;
     std::unordered_set<std::string> keys;
     std::istringstream input(text);
     std::string line;
     for (std::size_t lineNumber = 1; std::getline(input, line); ++lineNumber) {
+        // 支持带 UTF-8 BOM 的配置文件，同时跳过空行和以 # 开头的注释行。
         if (lineNumber == 1 && line.compare(0, 3, "\xef\xbb\xbf") == 0) {
             line.erase(0, 3);
         }
@@ -117,6 +156,7 @@ Settings parseConfig(const std::string& text, const std::filesystem::path& confi
         }
 
         try {
+            // 只按第一个等号拆分，因此日志文件路径中可以包含等号。
             const auto separator = entry.find('=');
             if (separator == std::string_view::npos) {
                 throw std::invalid_argument("expected key=value");
@@ -141,9 +181,10 @@ Settings parseConfig(const std::string& text, const std::filesystem::path& confi
             } else if (key == "directory_roll") {
                 settings.directoryRoll = parseDirectoryRoll(value);
             } else if (key == "max_bytes") {
-                settings.maxBytes = parsePositive(value);
+                settings.maxBytes = parseFileSize(value);
             } else if (key == "max_files") {
                 settings.maxFiles = parsePositive(value);
+                // 此上限与 spdlog 滚动文件输出端一致。
                 if (settings.maxFiles > 200000) {
                     throw std::invalid_argument("max_files exceeds 200000");
                 }
@@ -155,6 +196,7 @@ Settings parseConfig(const std::string& text, const std::filesystem::path& confi
                                         ": " + error.what());
         }
     }
+    // 相对日志路径始终以配置文件目录为基准。
     settings.file = (configDirectory / settings.file).lexically_normal();
     return settings;
 }
@@ -163,10 +205,12 @@ using RotatingFileSink = spdlog::sinks::rotating_file_sink_mt;
 
 std::unique_ptr<RotatingFileSink> openRotatingFile(
     const std::filesystem::path& file, std::size_t maxBytes, std::size_t maxFiles) {
+    // 由 spdlog 负责创建父目录、打开文件和按大小保留滚动备份。
     return std::make_unique<RotatingFileSink>(
         file.string<spdlog::filename_t::value_type>(), maxBytes, maxFiles);
 }
 
+// 外层按本地日期或小时选择目录，内层交给 spdlog 按文件大小滚动。
 class TimeDirectorySink final : public spdlog::sinks::base_sink<std::mutex> {
 public:
     explicit TimeDirectorySink(const Settings& settings)
@@ -174,11 +218,13 @@ public:
           maxBytes_(settings.maxBytes),
           maxFiles_(settings.maxFiles),
           rollByHour_(settings.directoryRoll == DirectoryRoll::hour) {
+        // 构造时打开当前周期的文件，让初次加载或热更新可以尽早发现路径错误。
         selectFile(spdlog::log_clock::now());
     }
 
 protected:
     void sink_it_(const spdlog::details::log_msg& message) override {
+        // 使用消息入队时的时间，确保跨小时或跨午夜积压的消息归入正确目录。
         selectFile(message.time);
         sink_->log(message);
     }
@@ -188,6 +234,7 @@ protected:
     }
 
     void set_formatter_(std::unique_ptr<spdlog::formatter> formatter) override {
+        // 当前文件和以后打开的文件各持有同一格式的独立副本。
         sink_->set_formatter(formatter->clone());
         formatter_ = std::move(formatter);
     }
@@ -195,6 +242,7 @@ protected:
 private:
     void selectFile(spdlog::log_clock::time_point timestamp) {
         const auto local = spdlog::details::os::localtime(spdlog::log_clock::to_time_t(timestamp));
+        // 用年份、年内日期和小时标识当前周期。按天归档时将小时固定为 0。
         const std::array period{local.tm_year, local.tm_yday, rollByHour_ ? local.tm_hour : 0};
         if (sink_ && period == period_) {
             return;
@@ -205,6 +253,7 @@ private:
         if (std::strftime(directory, sizeof(directory), format, &local) == 0) {
             throw std::runtime_error("cannot format VILog directory");
         }
+        // 将时间目录插入原有父目录与文件名之间。新文件就绪并刷新旧文件后再切换。
         auto next = openRotatingFile(file_.parent_path() / directory / file_.filename(),
                                      maxBytes_, maxFiles_);
         next->set_formatter(formatter_->clone());
@@ -224,6 +273,7 @@ private:
 };
 
 std::vector<spdlog::sink_ptr> makeSinks(const Settings& settings) {
+    // 文件输出始终启用。控制台输出由配置决定，两者使用相同的日志格式。
     std::vector<spdlog::sink_ptr> sinks;
     if (settings.console) {
         sinks.push_back(std::make_shared<spdlog::sinks::stdout_color_sink_mt>());
@@ -243,25 +293,31 @@ std::shared_ptr<spdlog::async_logger> makeLogger(
     const std::vector<spdlog::sink_ptr>& sinks,
     const std::shared_ptr<spdlog::details::thread_pool>& pool,
     spdlog::level::level_enum level) {
+    // 队列满时等待空间，避免覆盖或丢弃消息。
     auto logger = std::make_shared<spdlog::async_logger>(
         "VILog", sinks.begin(), sinks.end(), pool, spdlog::async_overflow_policy::block);
     logger->set_level(level);
+    // 后台线程写入 err 或 critical 后立即刷新各输出端。
     logger->flush_on(spdlog::level::err);
     return logger;
 }
 }
 
+// 管理异步日志实例和配置监视线程。业务线程入队与配置切换共用一把互斥锁。
 struct VILogger::Impl {
     explicit Impl(const std::filesystem::path& file)
         : configFile(std::filesystem::absolute(file)) {
         auto contents = readConfig(configFile);
         const auto settings = parseConfig(contents, configFile.parent_path());
+        // 单个日志工作线程按入队顺序处理消息。日志实例就绪后才启动配置监视。
         pool = std::make_shared<spdlog::details::thread_pool>(queueCapacity, 1);
         logger = makeLogger(makeSinks(settings), pool, settings.level);
         watcher = std::thread(&Impl::watchConfig, this, std::move(contents));
     }
 
     ~Impl() {
+        // 先停止配置监视，随后把刷新请求排到队列尾部。
+        // 线程池析构会处理剩余队列并等待日志工作线程退出。
         {
             const std::lock_guard lock(mutex);
             stopping = true;
@@ -277,8 +333,8 @@ struct VILogger::Impl {
         auto nextPool = std::make_shared<spdlog::details::thread_pool>(queueCapacity, 1);
         auto fallback = makeLogger(logger->sinks(), nextPool, logger->level());
 
-        // Finish pending writes before reopening a rotating file. Keep the old sinks
-        // on the new queue if opening the replacement sinks fails.
+        // 先用旧输出端处理完待写消息，再尝试打开新输出端。
+        // 若新文件打开失败，复用旧输出端的临时日志实例会继续在新队列上工作。
         logger->flush();
         pool.reset();
         pool = std::move(nextPool);
@@ -291,6 +347,7 @@ struct VILogger::Impl {
         for (;;) {
             {
                 std::unique_lock lock(mutex);
+                // 平时每秒检查一次。销毁实例时可提前唤醒，立即退出等待。
                 if (wakeup.wait_for(lock, reloadInterval, [this] { return stopping; })) {
                     return;
                 }
@@ -300,10 +357,12 @@ struct VILogger::Impl {
                 auto contents = readConfig(configFile);
                 if (contents != applied) {
                     apply(parseConfig(contents, configFile.parent_path()));
+                    // 只在应用成功后更新基准，后续轮询可以重试失败的配置。
                     applied = std::move(contents);
                 }
                 previousError.clear();
             } catch (const std::exception& error) {
+                // 相同错误连续出现时只提示一次，避免每秒重复输出。
                 if (previousError != error.what()) {
                     std::fprintf(stderr, "VILog: configuration reload failed: %s\n", error.what());
                     previousError = error.what();
@@ -335,6 +394,8 @@ void VILogger::write(Level level, std::string_view message, const char* file, in
     if (index >= spdlogLevels.size()) {
         return;
     }
+    // 持锁完成入队，避免热更新中途切换队列。spdlog 复制消息内容，
+    // 源文件名沿用调用方指针，日志宏传入的 __FILE__ 在异步处理期间有效。
     const std::lock_guard lock(impl_->mutex);
     impl_->logger->log(spdlog::source_loc{file, line, ""},
                        spdlogLevels[index],

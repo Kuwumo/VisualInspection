@@ -55,7 +55,7 @@ void run() {
 | `console` | `true` | 是否输出到终端 |
 | `file` | `logs/visualinspection.log` | 日志路径，相对路径以配置文件所在目录为基准 |
 | `directory_roll` | `off` | 按日志产生时的本地时间分目录，`day` 按天，`hour` 按小时，`off` 直接使用 `file` |
-| `max_bytes` | `5242880` | 文件滚动的字节数阈值 |
+| `max_bytes` | `5M` | 文件滚动阈值，支持纯数字字节数或带单位的正整数，如 `512KB`、`5M`、`1GB`。单位支持 `B`、`K/KB`、`M/MB`、`G/GB`，大小写均可，按 1024 进位 |
 | `max_files` | `3` | 每个目录内保留的滚动备份数量，另有一个当前日志文件 |
 
 示例配置启用了 `directory_roll=day`，例如写到 `logs/2026-12-08/visualinspection.log`。设为 `hour` 时，例如写到 `logs/2026-12-08/14/visualinspection.log`。每个时间目录内继续按 `max_bytes` 滚动文件。
