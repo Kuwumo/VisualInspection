@@ -36,4 +36,32 @@ Release 可执行文件生成在 `dist/release/`，Debug 可执行文件生成�
 
 两个模块的动态库与对应配置的可执行文件同目录。在 Windows 上，spdlog DLL 也位于该目录，两个模块的导入库 `VICore.lib` 和 `VILog.lib` 位于各模块对应的构建子目录。
 
+## VILog 使用
+
+将 `src/VILog/vilog.conf` 复制到程序的工作目录，并在业务入口创建一个供各线程共用的日志实例。同一个日志文件由一个实例管理滚动。
+
+```cpp
+#include "VILog/VILogger.h"
+
+void run() {
+    vi::log::VILogger logger("vilog.conf");
+    VI_LOG_INFO(logger, "检测服务已启动");
+}
+```
+
+| 配置项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `level` | `info` | 最低日志级别，可设为 `trace`、`debug`、`info`、`warn`、`err` 或 `critical` |
+| `console` | `true` | 是否输出到终端 |
+| `file` | `logs/visualinspection.log` | 日志路径，相对路径以配置文件所在目录为基准 |
+| `directory_roll` | `off` | 按日志产生时的本地时间分目录，`day` 按天，`hour` 按小时，`off` 直接使用 `file` |
+| `max_bytes` | `5242880` | 文件滚动的字节数阈值 |
+| `max_files` | `3` | 每个目录内保留的滚动备份数量，另有一个当前日志文件 |
+
+示例配置启用了 `directory_roll=day`，例如写到 `logs/2026-12-08/visualinspection.log`。设为 `hour` 时，例如写到 `logs/2026-12-08/14/visualinspection.log`。每个时间目录内继续按 `max_bytes` 滚动文件。
+
+各级别分别使用 `VI_LOG_TRACE`、`VI_LOG_DEBUG`、`VI_LOG_INFO`、`VI_LOG_WARN`、`VI_LOG_ERROR` 和 `VI_LOG_CRITICAL`。日志包含本地时间、级别、调用线程 ID、源文件名和行号。后台线程写入 `err` 和 `critical` 后立即刷新。异步队列满时调用方等待可用空间，实例销毁时写完已入队的消息。
+
+配置每秒检查一次。初始化失败会抛出异常。运行期间遇到无效配置或无法打开新日志文件时，当前配置继续生效，错误输出到标准错误流。
+
 本项目采用 MIT 许可证，全文见 LICENSE。
