@@ -3,6 +3,7 @@
 
 #include "VIVariant.h"
 
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
 
@@ -10,9 +11,7 @@ namespace vi::core {
 namespace {
 VITypeId checkedComplexType(VITypeId type) {
     switch (type) {
-    case VITypeId::Array:
     case VITypeId::Struct:
-    case VITypeId::Enum:
     case VITypeId::Custom:
         return type;
     default:
@@ -24,13 +23,14 @@ VITypeId checkedComplexType(VITypeId type) {
 VIVariant::VIVariant(std::uint64_t id, std::string name, VITypeCategory category, VITypeId type) noexcept
     : typeInfo_(category, type), id_(id), name_(std::move(name)) {}
 
+// 复制或移动构造的是独立变量，原对象仍属于原父变量。
 VIVariant::VIVariant(const VIVariant& other)
     : typeInfo_(other.typeInfo_), id_(other.id_), name_(other.name_) {}
 
 VIVariant::VIVariant(VIVariant&& other) noexcept
     : typeInfo_(other.typeInfo_), id_(other.id_), name_(std::move(other.name_)) {}
 
-// 赋值只转移变量信息，数据指针继续指向目标对象自己的载荷成员。
+// 赋值只转移变量信息，目标对象保留自己的数据指针和父链接。
 VIVariant& VIVariant::operator=(const VIVariant& other) {
     name_ = other.name_;
     typeInfo_ = other.typeInfo_;
@@ -105,6 +105,184 @@ void VIStringVariant::setValue(std::string_view value) {
 
 std::size_t VIStringVariant::byte_length() const noexcept {
     return size_;
+}
+
+VIArrayVariant::VIArrayVariant(std::uint64_t id, std::string name) noexcept
+    : VIVariant(id, std::move(name), VITypeCategory::Complex, VITypeId::Array) {
+    data = &elements_;
+}
+
+VIArrayVariant::VIArrayVariant(VIArrayVariant&& other) noexcept
+    : VIVariant(std::move(other)), elements_(std::move(other.elements_)) {
+    data = &elements_;
+    reparentElements();
+}
+
+VIArrayVariant& VIArrayVariant::operator=(VIArrayVariant&& other) {
+    if (this == &other) {
+        return *this;
+    }
+    // 源和目标共享同一条祖先链时，直接移动可能形成环或销毁赋值源。
+    if (other.contains(*this) || contains(other)) {
+        throw std::invalid_argument("Cannot move-assign arrays on the same ancestor chain");
+    }
+
+    VIVariant::operator=(std::move(other));
+    elements_ = std::move(other.elements_);
+    reparentElements();
+    return *this;
+}
+
+VIVariant& VIArrayVariant::at(std::size_t index) {
+    return *elements_.at(index);
+}
+
+const VIVariant& VIArrayVariant::at(std::size_t index) const {
+    return *elements_.at(index);
+}
+
+std::unique_ptr<VIVariant> VIArrayVariant::takeAt(std::size_t index) {
+    auto element = std::move(elements_.at(index));
+    elements_.erase(elements_.begin() + static_cast<Elements::difference_type>(index));
+    element->parent = nullptr;
+    return element;
+}
+
+std::size_t VIArrayVariant::byte_length() const noexcept {
+    std::size_t length = 0;
+    const auto maxLength = (std::numeric_limits<std::size_t>::max)();
+    for (const auto& element : elements_) {
+        const auto elementLength = element->byte_length();
+        if (elementLength > maxLength - length) {
+            return maxLength;
+        }
+        length += elementLength;
+    }
+    return length;
+}
+
+void VIArrayVariant::validateElement(const VIVariant* element) const {
+    if (!element) {
+        throw std::invalid_argument("Array element must not be null");
+    }
+    const auto* array = dynamic_cast<const VIArrayVariant*>(element);
+    if (array && array->contains(*this)) {
+        throw std::invalid_argument("Array element would create an ownership cycle");
+    }
+}
+
+bool VIArrayVariant::contains(const VIArrayVariant& array) const noexcept {
+    if (this == &array) {
+        return true;
+    }
+    for (const auto& element : elements_) {
+        const auto* child = dynamic_cast<const VIArrayVariant*>(element.get());
+        if (child && child->contains(array)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void VIArrayVariant::reparentElements() noexcept {
+    // 只需重绑直接子元素，更深层元素的父对象地址没有变化。
+    for (auto& element : elements_) {
+        element->parent = this;
+    }
+}
+
+VIEnumVariant::VIEnumVariant(std::uint64_t id, std::string name,
+                             Aliases aliases, Values values, std::size_t index)
+    : VIVariant(id, std::move(name), VITypeCategory::Complex, VITypeId::Enum),
+      aliases_(std::move(aliases)), values_(std::move(values)) {
+    if (aliases_.size() != values_.size()) {
+        throw std::invalid_argument("Enum alias and value lists must have the same length");
+    }
+    if (values_.empty()) {
+        throw std::invalid_argument("Enum must have at least one option");
+    }
+    select(index);
+}
+
+VIEnumVariant::VIEnumVariant(const VIEnumVariant& other)
+    : VIVariant(other), aliases_(other.aliases_), values_(other.values_),
+      selectedIndex_(other.selectedIndex_) {
+    bindSelectedValue();
+}
+
+VIEnumVariant::VIEnumVariant(VIEnumVariant&& other) noexcept : VIVariant(std::move(other)) {
+    moveOptionsFrom(other);
+}
+
+VIEnumVariant& VIEnumVariant::operator=(const VIEnumVariant& other) {
+    if (this != &other) {
+        *this = VIEnumVariant(other);
+    }
+    return *this;
+}
+
+VIEnumVariant& VIEnumVariant::operator=(VIEnumVariant&& other) noexcept {
+    if (this != &other) {
+        VIVariant::operator=(std::move(other));
+        moveOptionsFrom(other);
+    }
+    return *this;
+}
+
+const std::string& VIEnumVariant::alias() const {
+    return aliases_[selectedIndex_.value()];
+}
+
+VIEnumVariant::Value VIEnumVariant::value() const {
+    return values_[selectedIndex_.value()];
+}
+
+void VIEnumVariant::select(std::size_t index) {
+    selectByIndex(index);
+}
+
+void VIEnumVariant::selectByIndex(std::size_t index) {
+    if (index >= values_.size()) {
+        throw std::out_of_range("Enum option index out of range");
+    }
+    selectedIndex_ = index;
+    bindSelectedValue();
+}
+
+void VIEnumVariant::selectByValue(Value value) {
+    const auto found = std::find(values_.cbegin(), values_.cend(), value);
+    if (found == values_.cend()) {
+        throw std::out_of_range("Enum option value not found");
+    }
+    selectByIndex(static_cast<std::size_t>(found - values_.cbegin()));
+}
+
+void VIEnumVariant::selectByName(std::string_view name) {
+    const auto found = std::find_if(aliases_.cbegin(), aliases_.cend(),
+        [name](const std::string& alias) { return std::string_view(alias) == name; });
+    if (found == aliases_.cend()) {
+        throw std::out_of_range("Enum option name not found");
+    }
+    selectByIndex(static_cast<std::size_t>(found - aliases_.cbegin()));
+}
+
+std::size_t VIEnumVariant::byte_length() const noexcept {
+    // 当前枚举值是载荷，选项列表用于解释该值。
+    return selectedIndex_ ? sizeof(Value) : 0;
+}
+
+void VIEnumVariant::bindSelectedValue() noexcept {
+    data = selectedIndex_ ? &values_[*selectedIndex_] : nullptr;
+}
+
+void VIEnumVariant::moveOptionsFrom(VIEnumVariant& other) noexcept {
+    aliases_ = std::move(other.aliases_);
+    values_ = std::move(other.values_);
+    selectedIndex_ = std::exchange(other.selectedIndex_, std::nullopt);
+    bindSelectedValue();
+    other.aliases_.clear();
+    other.values_.clear();
+    other.bindSelectedValue();
 }
 
 VIComplexVariant::VIComplexVariant(std::uint64_t id, std::string name,
