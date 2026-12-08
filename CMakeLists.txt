@@ -6,10 +6,14 @@ include(Dependencies)
 
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PROJECT_SOURCE_DIR}/dist/$<LOWER_CASE:$<CONFIG>>")
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+
+add_subdirectory(src/VICore)
+add_subdirectory(src/VILog)
 
 add_executable(VisualInspection src/main.cpp)
 target_compile_features(VisualInspection PRIVATE cxx_std_17)
-target_link_libraries(VisualInspection PRIVATE spdlog::spdlog)
+target_link_libraries(VisualInspection PRIVATE VICore VILog)
 
 option(VISUALINSPECTION_INCLUDE_SOURCE "Bundle third-party dependency source archives in dist" OFF)
 add_custom_target(inspection_package_files
@@ -20,9 +24,3 @@ add_custom_target(inspection_package_files
             -P "${PROJECT_SOURCE_DIR}/cmake/PackageFiles.cmake"
     VERBATIM)
 add_dependencies(VisualInspection inspection_package_files)
-if(WIN32)
-    add_custom_command(TARGET VisualInspection POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "$<TARGET_FILE:spdlog::spdlog>" "$<TARGET_FILE_DIR:VisualInspection>"
-        VERBATIM)
-endif()
