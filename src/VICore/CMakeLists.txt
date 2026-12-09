@@ -3,6 +3,9 @@
 add_library(VICore SHARED
     VICore.cpp
     VICore.h
+    VINode.cpp
+    VINode.h
+    VINodeArgs.h
     VIProject.h
     VIProjectManager.cpp
     VIProjectManager.h

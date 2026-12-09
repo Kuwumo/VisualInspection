@@ -1,0 +1,23 @@
+﻿#pragma once
+
+#include <cstddef>
+#include <string>
+
+namespace vi::log {
+class VILogger;
+}
+
+namespace vi::core {
+struct VINodeArgs {
+    std::string name;
+    std::string id;
+
+    // 内存由调用方预先分配和释放，大小以字节为单位。
+    void* preallocatedMemory = nullptr;
+    std::size_t preallocatedMemorySize = 0;
+
+    // 借用调用方提供的日志对象和上下文。
+    vi::log::VILogger* logger = nullptr;
+    void* userContext = nullptr;
+};
+}
