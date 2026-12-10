@@ -1,0 +1,42 @@
+# VIBase 动态库提供变量类型和运行时节点接口。
+add_library(VIBase SHARED
+    VINode.cpp
+    VINode.h
+    VINodeArgs.h
+    VIType.h
+    VIVariant.cpp
+    VIVariant.h
+)
+
+target_compile_features(VIBase PUBLIC cxx_std_17)
+set_target_properties(VIBase PROPERTIES CXX_VISIBILITY_PRESET hidden)
+
+include(GenerateExportHeader)
+generate_export_header(VIBase)
+
+add_library(VIBase::VIBase ALIAS VIBase)
+
+include(GNUInstallDirs)
+target_include_directories(VIBase PUBLIC
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/..>"
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>"
+    "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
+)
+
+install(TARGETS VIBase EXPORT VIBaseTargets
+    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}" COMPONENT VIBase
+    LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}" COMPONENT VIBase
+    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}" COMPONENT VIBase
+)
+install(FILES
+    VINode.h VINodeArgs.h VIType.h VIVariant.h
+    "${CMAKE_CURRENT_BINARY_DIR}/vibase_export.h"
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/VIBase"
+    COMPONENT VIBase
+)
+install(EXPORT VIBaseTargets
+    FILE VIBaseConfig.cmake
+    NAMESPACE VIBase::
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/VIBase"
+    COMPONENT VIBase
+)

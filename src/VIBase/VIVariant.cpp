@@ -82,6 +82,8 @@ VIStringVariant& VIStringVariant::operator=(VIStringVariant&& other) noexcept {
     return *this;
 }
 
+VIStringVariant::~VIBasicVariant() = default;
+
 std::string_view VIStringVariant::value() const noexcept {
     return {buffer_ ? buffer_.get() : "", size_};
 }
@@ -132,6 +134,8 @@ VIArrayVariant& VIArrayVariant::operator=(VIArrayVariant&& other) {
     reparentElements();
     return *this;
 }
+
+VIArrayVariant::~VIArrayVariant() = default;
 
 VIVariant& VIArrayVariant::at(std::size_t index) {
     return *elements_.at(index);
@@ -233,6 +237,8 @@ const std::string& VIEnumVariant::alias() const {
     return aliases_[selectedIndex_.value()];
 }
 
+VIEnumVariant::~VIEnumVariant() = default;
+
 VIEnumVariant::Value VIEnumVariant::value() const {
     return values_[selectedIndex_.value()];
 }
@@ -301,6 +307,8 @@ VIComplexVariant::VIComplexVariant(VIComplexVariant&& other) noexcept
     : VIVariant(std::move(other)), bytes(std::move(other.bytes)) {
     data = &bytes;
 }
+
+VIComplexVariant::~VIComplexVariant() = default;
 
 std::size_t VIComplexVariant::byte_length() const noexcept {
     return bytes.size();

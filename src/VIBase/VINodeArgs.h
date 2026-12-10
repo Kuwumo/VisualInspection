@@ -1,5 +1,7 @@
 ﻿#pragma once
 
+#include "vibase_export.h"
+
 #include <cstddef>
 #include <string>
 
@@ -8,7 +10,7 @@ class VILogger;
 }
 
 namespace vi::core {
-struct VINodeArgs {
+struct VIBASE_EXPORT VINodeArgs {
     std::string name;
     std::string id;
 

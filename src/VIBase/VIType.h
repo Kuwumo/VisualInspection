@@ -3,13 +3,15 @@
 
 #pragma once
 
+#include "vibase_export.h"
+
 #include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <string>
 
 namespace vi::core {
-static_assert(CHAR_BIT == 8, "VICore variable types require 8-bit bytes");
+static_assert(CHAR_BIT == 8, "VIBase variable types require 8-bit bytes");
 
 namespace detail {
 // 统一规定变量结构体的对象对齐边界。持久化格式仍需按字段编码。
@@ -44,7 +46,7 @@ enum class VITypeId : std::uint16_t {
 };
 
 // 变量的只读类型信息，由 VIVariant 作为成员持有。
-struct alignas(detail::variableAlignment) VIType {
+struct VIBASE_EXPORT VIType {
     VITypeCategory category() const noexcept { return category_; }
     VITypeId type() const noexcept { return type_; }
 
@@ -58,7 +60,7 @@ private:
     VIType& operator=(VIType&&) noexcept = default;
     ~VIType() = default;
 
-    VITypeCategory category_;
+    alignas(detail::variableAlignment) VITypeCategory category_;
     VITypeId type_;
 };
 

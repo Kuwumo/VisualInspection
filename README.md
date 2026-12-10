@@ -23,18 +23,36 @@ cmake --build build --config Release
 
 第三方依赖放在 `deps/`，依赖查找配置放在 `cmake/`，构建中间文件位于 `build/`。
 
-程序入口位于 `src/main.cpp`。核心模块位于 `src/VICore/`，日志模块位于 `src/VILog/`，各自管理公开头文件、实现和 CMake 配置。主程序链接已启用的模块，日志模块使用 spdlog。
+程序入口位于 `src/main.cpp`。基础模块位于 `src/VIBase/`，核心模块位于 `src/VICore/`，日志模块位于 `src/VILog/`，各自管理公开头文件、实现和 CMake 配置。主程序链接已启用的模块，日志模块使用 spdlog。
 
-`VISUALINSPECTION_BUILD_VICORE` 和 `VISUALINSPECTION_BUILD_VILOG` 默认均为 `ON`，可分别设为 `OFF`。例如，以下配置只构建主程序和 `VICore`。
+`VISUALINSPECTION_BUILD_VIBASE`、`VISUALINSPECTION_BUILD_VICORE` 和 `VISUALINSPECTION_BUILD_VILOG` 默认均为 `ON`，可分别设为 `OFF`。例如，以下配置构建主程序、`VIBase` 和 `VICore`。
 
 ```sh
-cmake -S . -B build -DVISUALINSPECTION_BUILD_VICORE=ON -DVISUALINSPECTION_BUILD_VILOG=OFF
+cmake -S . -B build -DVISUALINSPECTION_BUILD_VIBASE=ON -DVISUALINSPECTION_BUILD_VICORE=ON -DVISUALINSPECTION_BUILD_VILOG=OFF
 cmake --build build --config Release
 ```
 
 Release 可执行文件生成在 `dist/release/`，Debug 可执行文件生成在 `dist/debug/`。将上述命令中的 `Release` 换成 `Debug` 即可构建调试版。要运行发布版，Windows 下执行 `.\dist\release\VisualInspection.exe`，Linux 和 macOS 下执行 `./dist/release/VisualInspection`。
 
-两个模块的动态库与对应配置的可执行文件同目录。在 Windows 上，spdlog DLL 也位于该目录，两个模块的导入库 `VICore.lib` 和 `VILog.lib` 位于各模块对应的构建子目录。
+各模块的动态库与对应配置的可执行文件同目录。在 Windows 上，启用 VILog 时，spdlog DLL 也位于该目录。各模块的导入库位于对应的构建子目录。
+
+## VIBase 变量和运行时节点
+
+使用变量或运行时节点时，包含 `VIBase/VIVariant.h` 和 `VIBase/VINode.h`。这些类型使用 `vi::core` 命名空间。构建后可单独安装 DLL、导入库和公开头文件。
+
+```sh
+cmake --build build --config Release --target VIBase
+cmake --install build --config Release --component VIBase --prefix sdk
+```
+
+节点项目将 SDK 安装目录传给 `CMAKE_PREFIX_PATH`，并链接以下 CMake 目标。
+
+```cmake
+find_package(VIBase CONFIG REQUIRED)
+target_link_libraries(MyNode PRIVATE VIBase::VIBase)
+```
+
+节点类继承 `vi::core::VINode` 并实现其生命周期方法。运行时需要让系统能够找到 `VIBase.dll`。宿主、节点 DLL 和 VIBase 需使用兼容的编译器、架构、C++ 运行库和构建配置。输入、输出和节点参数的指针由绑定方管理生命周期。节点 DLL 如需向宿主提供节点对象，应同时提供创建和销毁入口，让对象在创建它的模块内销毁。
 
 ## VICore 工程管理
 

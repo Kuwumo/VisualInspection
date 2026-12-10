@@ -4,7 +4,7 @@
 #pragma once
 
 #include "VIType.h"
-#include "vicore_export.h"
+#include "vibase_export.h"
 
 #include <cstddef>
 #include <limits>
@@ -16,9 +16,10 @@
 #include <vector>
 
 namespace vi::core {
-// 变量的公共接口。通过基类指针管理派生变量时，虚析构会释放具体载荷。
-struct alignas(detail::variableAlignment) VIVariant {
-    VICORE_EXPORT virtual ~VIVariant();
+// 变量的公共接口。虚析构会释放具体载荷。
+// 节点从输入和输出槽位取得的变量指针由绑定方管理生命周期。
+struct VIBASE_EXPORT VIVariant {
+    virtual ~VIVariant();
 
     std::uint64_t id() const noexcept { return id_; }
     const std::string& name() const noexcept { return name_; }
@@ -36,12 +37,12 @@ struct alignas(detail::variableAlignment) VIVariant {
     VIVariant* parent = nullptr;
 
 protected:
-    VICORE_EXPORT VIVariant(std::uint64_t id, std::string name,
-                            VITypeCategory category, VITypeId type) noexcept;
-    VICORE_EXPORT VIVariant(const VIVariant& other);
-    VICORE_EXPORT VIVariant(VIVariant&& other) noexcept;
-    VICORE_EXPORT VIVariant& operator=(const VIVariant& other);
-    VICORE_EXPORT VIVariant& operator=(VIVariant&& other) noexcept;
+    VIVariant(std::uint64_t id, std::string name,
+              VITypeCategory category, VITypeId type) noexcept;
+    VIVariant(const VIVariant& other);
+    VIVariant(VIVariant&& other) noexcept;
+    VIVariant& operator=(const VIVariant& other);
+    VIVariant& operator=(VIVariant&& other) noexcept;
 
 private:
     VIType typeInfo_;
@@ -50,7 +51,7 @@ private:
 };
 
 template <typename T>
-struct alignas(detail::variableAlignment) VIBasicVariant final : VIVariant {
+struct VIBasicVariant final : VIVariant {
     static_assert(detail::basicTypeId<T> != VITypeId::Unknown, "Unsupported VIBasicVariant type");
     static_assert(!std::is_same_v<T, float> ||
                       (sizeof(T) == 4 && std::numeric_limits<T>::is_iec559),
@@ -90,17 +91,18 @@ struct alignas(detail::variableAlignment) VIBasicVariant final : VIVariant {
 
 // String 变量拥有 char 数组，额外保留一个结尾零字节供 C 字符串接口使用。
 template <>
-struct alignas(detail::variableAlignment) VIBasicVariant<std::string> final : VIVariant {
-    VICORE_EXPORT VIBasicVariant(std::uint64_t id, std::string name, std::string_view initialValue);
-    VICORE_EXPORT VIBasicVariant(const VIBasicVariant& other);
-    VICORE_EXPORT VIBasicVariant(VIBasicVariant&& other) noexcept;
-    VICORE_EXPORT VIBasicVariant& operator=(const VIBasicVariant& other);
-    VICORE_EXPORT VIBasicVariant& operator=(VIBasicVariant&& other) noexcept;
+struct VIBASE_EXPORT VIBasicVariant<std::string> final : VIVariant {
+    VIBasicVariant(std::uint64_t id, std::string name, std::string_view initialValue);
+    ~VIBasicVariant() override;
+    VIBasicVariant(const VIBasicVariant& other);
+    VIBasicVariant(VIBasicVariant&& other) noexcept;
+    VIBasicVariant& operator=(const VIBasicVariant& other);
+    VIBasicVariant& operator=(VIBasicVariant&& other) noexcept;
 
     // 长度按字节计，包含载荷中的零字节。返回的视图随数组替换而失效。
-    VICORE_EXPORT std::string_view value() const noexcept;
-    VICORE_EXPORT void setValue(std::string_view value);
-    VICORE_EXPORT std::size_t byte_length() const noexcept override;
+    std::string_view value() const noexcept;
+    void setValue(std::string_view value);
+    std::size_t byte_length() const noexcept override;
 
 private:
     std::unique_ptr<char[]> buffer_;
@@ -110,18 +112,19 @@ private:
 using VIStringVariant = VIBasicVariant<std::string>;
 
 // Array 按顺序拥有子变量，子变量可以是基础值、复杂值或另一个 Array。
-struct alignas(detail::variableAlignment) VIArrayVariant final : VIVariant {
+struct VIBASE_EXPORT VIArrayVariant final : VIVariant {
     using Elements = std::vector<std::unique_ptr<VIVariant>>;
 
-    VICORE_EXPORT VIArrayVariant(std::uint64_t id, std::string name) noexcept;
-    VICORE_EXPORT VIArrayVariant(VIArrayVariant&& other) noexcept;
-    VICORE_EXPORT VIArrayVariant& operator=(VIArrayVariant&& other);
+    VIArrayVariant(std::uint64_t id, std::string name) noexcept;
+    ~VIArrayVariant() override;
+    VIArrayVariant(VIArrayVariant&& other) noexcept;
+    VIArrayVariant& operator=(VIArrayVariant&& other);
     VIArrayVariant(const VIArrayVariant&) = delete;
     VIArrayVariant& operator=(const VIArrayVariant&) = delete;
 
     std::size_t size() const noexcept { return elements_.size(); }
-    VICORE_EXPORT VIVariant& at(std::size_t index);
-    VICORE_EXPORT const VIVariant& at(std::size_t index) const;
+    VIVariant& at(std::size_t index);
+    const VIVariant& at(std::size_t index) const;
 
     // 校验通过后才接收所有权，元素类型可由调用方的 unique_ptr 推导。
     template <typename T>
@@ -132,11 +135,11 @@ struct alignas(detail::variableAlignment) VIArrayVariant final : VIVariant {
     }
 
     // 移除指定位置并将所有权移交给调用方。
-    VICORE_EXPORT std::unique_ptr<VIVariant> takeAt(std::size_t index);
-    VICORE_EXPORT std::size_t byte_length() const noexcept override;
+    std::unique_ptr<VIVariant> takeAt(std::size_t index);
+    std::size_t byte_length() const noexcept override;
 
 private:
-    VICORE_EXPORT void validateElement(const VIVariant* element) const;
+    void validateElement(const VIVariant* element) const;
     bool contains(const VIArrayVariant& array) const noexcept;
     void reparentElements() noexcept;
 
@@ -145,30 +148,31 @@ private:
 };
 
 // 两份列表按下标一一对应。当前下标同时决定别名和 64 位有符号枚举值。
-struct alignas(detail::variableAlignment) VIEnumVariant final : VIVariant {
+struct VIBASE_EXPORT VIEnumVariant final : VIVariant {
     using Value = std::int64_t;
     using Aliases = std::vector<std::string>;
     using Values = std::vector<Value>;
 
-    VICORE_EXPORT VIEnumVariant(std::uint64_t id, std::string name,
-                                Aliases aliases, Values values, std::size_t index = 0);
-    VICORE_EXPORT VIEnumVariant(const VIEnumVariant& other);
-    VICORE_EXPORT VIEnumVariant(VIEnumVariant&& other) noexcept;
-    VICORE_EXPORT VIEnumVariant& operator=(const VIEnumVariant& other);
-    VICORE_EXPORT VIEnumVariant& operator=(VIEnumVariant&& other) noexcept;
+    VIEnumVariant(std::uint64_t id, std::string name,
+                  Aliases aliases, Values values, std::size_t index = 0);
+    ~VIEnumVariant() override;
+    VIEnumVariant(const VIEnumVariant& other);
+    VIEnumVariant(VIEnumVariant&& other) noexcept;
+    VIEnumVariant& operator=(const VIEnumVariant& other);
+    VIEnumVariant& operator=(VIEnumVariant&& other) noexcept;
 
     const Aliases& aliases() const noexcept { return aliases_; }
     const Values& values() const noexcept { return values_; }
     std::optional<std::size_t> selectedIndex() const noexcept { return selectedIndex_; }
-    VICORE_EXPORT const std::string& alias() const;
-    VICORE_EXPORT Value value() const;
+    const std::string& alias() const;
+    Value value() const;
 
     // 三种方式使用同一选中下标。按值或名称匹配时选择第一项。
-    VICORE_EXPORT void select(std::size_t index);
-    VICORE_EXPORT void selectByIndex(std::size_t index);
-    VICORE_EXPORT void selectByValue(Value value);
-    VICORE_EXPORT void selectByName(std::string_view name);
-    VICORE_EXPORT std::size_t byte_length() const noexcept override;
+    void select(std::size_t index);
+    void selectByIndex(std::size_t index);
+    void selectByValue(Value value);
+    void selectByName(std::string_view name);
+    std::size_t byte_length() const noexcept override;
 
 private:
     void bindSelectedValue() noexcept;
@@ -180,16 +184,17 @@ private:
 };
 
 // 结构体和自定义变量保存原始字节，由调用方定义载荷的内部编码。
-struct alignas(detail::variableAlignment) VIComplexVariant final : VIVariant {
+struct VIBASE_EXPORT VIComplexVariant final : VIVariant {
     using Bytes = std::vector<std::uint8_t>;
 
-    VICORE_EXPORT VIComplexVariant(std::uint64_t id, std::string name,
-                                   VITypeId type, Bytes initialBytes = {});
-    VICORE_EXPORT VIComplexVariant(const VIComplexVariant& other);
-    VICORE_EXPORT VIComplexVariant(VIComplexVariant&& other) noexcept;
+    VIComplexVariant(std::uint64_t id, std::string name,
+                     VITypeId type, Bytes initialBytes = {});
+    ~VIComplexVariant() override;
+    VIComplexVariant(const VIComplexVariant& other);
+    VIComplexVariant(VIComplexVariant&& other) noexcept;
     VIComplexVariant& operator=(const VIComplexVariant&) = default;
     VIComplexVariant& operator=(VIComplexVariant&&) noexcept = default;
-    VICORE_EXPORT std::size_t byte_length() const noexcept override;
+    std::size_t byte_length() const noexcept override;
 
     Bytes bytes;
 };
