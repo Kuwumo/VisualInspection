@@ -1,11 +1,15 @@
-﻿#pragma once
+﻿// 作者：YJ
+// 修改时间：2026-12-14
+
+#pragma once
 
 #include "VIBase/VINode.h"
 #include "VIBase/VIVariant.h"
 
+#include <functional>
 #include <memory>
 #include <string_view>
-#include <utility>
+#include <vector>
 
 namespace vi::core {
 // 任务独占节点和默认变量。由一个控制线程配置和启动，可从其他线程停止、等待或查询运行状态。
@@ -33,8 +37,33 @@ public:
     // 可选的批量操作。运行到每个节点时自动检查初始化状态。
     void initialize();
     void release();
-    void runOnce();   // 同步执行一轮
-    void startLoop(); // 在后台连续执行
+
+private:
+    friend class VITaskRunner;
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// 独立任务和工程共用一个执行器，按顺序执行选中的任务，避免任务间切换时丢失停止请求。
+class VITaskRunner {
+    struct Impl;
+public:
+    VITaskRunner();
+    ~VITaskRunner();
+
+    // 配置期间和执行期间互斥。执行器持有的节点地址仅在运行期间使用。
+    class Edit {
+    public:
+        explicit Edit(VITaskRunner& runner);
+        ~Edit();
+        Edit(const Edit&) = delete;
+        Edit& operator=(const Edit&) = delete;
+    private:
+        Impl& state_;
+    };
+
+    // 在锁内获取任务列表，直到所有节点结束前禁止编辑。
+    void start(const std::function<std::vector<VITask*>()>& select, bool loop);
     bool isRunning() const;
     // stop 请求协作停止并等待本轮清理。节点自身调用时仅请求停止。
     // wait 等待执行结束。两者都会将后台执行异常传回调用方。
@@ -42,7 +71,6 @@ public:
     void wait();
 
 private:
-    struct Impl;
     std::unique_ptr<Impl> impl_;
 };
 }

@@ -1,41 +1,45 @@
 ﻿// 作者：YJ
-// 修改时间：2026-12-08
+// 修改时间：2026-12-14
 
 #pragma once
 
-#include "VIProject.h"
+#include "VIProjectRuntime.h"
 
 #include <filesystem>
-#include <optional>
-#include <string_view>
+#include <map>
 
 namespace vi::core {
+// 只管理已打开的工程、当前工程和文件路径。
 class VIProjectManager {
 public:
-    // 新建工程后，内存中已有可编辑的工程，首次保存时需指定路径。
     void createProject(std::string name);
     void openProject(const std::filesystem::path& path);
+    void switchProject(VIProjectId id);
     void closeProject(bool discardUnsavedChanges = false);
-
-    void renameProject(std::string name);
-    void addNode(VIProjectNode node);
-    void updateNode(VIProjectNode node);
-    void removeNode(std::string_view id);
-
     void saveProject();
     void saveProject(const std::filesystem::path& path);
 
-    // 返回的指针由管理器持有，切换或关闭工程后应重新获取。
-    const VIProject* currentProject() const noexcept;
+    std::vector<VIProjectId> projectIds() const;
+    VIProjectId currentProjectId() const noexcept { return current_; }
+    const VIProject* project(VIProjectId id) const noexcept;
+    const VIProject* currentProject() const noexcept { return project(current_); }
     const std::filesystem::path& currentPath() const noexcept;
     bool hasUnsavedChanges() const noexcept;
+    VIProjectRuntime& requireProject();
 
 private:
-    VIProject& requireProject();
-    void requireCleanProject() const;
+    struct Entry {
+        Entry(VIProject data, std::filesystem::path source);
+        std::filesystem::path path;
+        VIProjectRuntime runtime;
+    };
 
-    std::optional<VIProject> project_;
-    std::filesystem::path path_;
-    bool dirty_ = false;
+    Entry& currentEntry();
+    VIProjectId findByPath(const std::filesystem::path& path) const;
+    void activateNew(VIProject data, std::filesystem::path path);
+
+    std::map<VIProjectId, Entry> projects_;
+    VIProjectId current_ = 0;
+    VIProjectId nextId_ = 1;
 };
 }

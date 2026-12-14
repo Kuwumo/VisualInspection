@@ -1,5 +1,5 @@
 ﻿// 作者：YJ
-// 修改时间：2026-12-08
+// 修改时间：2026-12-14
 
 #include "VIProjectStorage.h"
 
@@ -15,7 +15,7 @@
 namespace vi::core::detail {
 namespace {
 constexpr int applicationId = 0x56495052; // VIPR
-constexpr int schemaVersion = 1;
+constexpr int schemaVersion = 3;
 constexpr int busyTimeoutMs = 2000;
 
 using Database = std::unique_ptr<sqlite3, decltype(&sqlite3_close)>;
@@ -105,30 +105,36 @@ void insert(sqlite3_stmt* statement) {
     check(database, sqlite3_reset(statement), SQLITE_OK, "Cannot reset project database statement");
 }
 
-void ensureSchema(sqlite3* database, bool allowCreate) {
+int ensureSchema(sqlite3* database, bool allowCreate) {
     const auto id = readInteger(database, "PRAGMA application_id");
     const auto version = readInteger(database, "PRAGMA user_version");
-    if (id == applicationId && version == schemaVersion) {
-        return;
-    }
-    if (!allowCreate || id != 0 || version != 0 ||
-        readInteger(database, "SELECT EXISTS(SELECT 1 FROM sqlite_master)") != 0) {
+    if (id == applicationId && version >= 1 && version <= schemaVersion) {
+        // 旧工程只在保存时升级，保留本版本不再使用的历史数据表。
+        if (!allowCreate || version == schemaVersion) {
+            return version;
+        }
+    } else if (allowCreate && id == 0 && version == 0 &&
+               readInteger(database, "SELECT EXISTS(SELECT 1 FROM sqlite_master)") == 0) {
+        execute(database, "CREATE TABLE project (id INTEGER PRIMARY KEY CHECK(id = 1), name TEXT NOT NULL);");
+    } else {
         throw std::runtime_error("Invalid or unsupported VICore project database");
     }
 
-    execute(database,
-        "CREATE TABLE project (id INTEGER PRIMARY KEY CHECK(id = 1), name TEXT NOT NULL);"
-        "CREATE TABLE nodes (position INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE,"
-        "                    name TEXT NOT NULL, type TEXT NOT NULL);");
+    if (version < 2) {
+        execute(database,
+            "CREATE TABLE tasks (position INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE,"
+            "                    selected INTEGER NOT NULL CHECK(selected IN (0, 1)));");
+    }
     const auto marker = "PRAGMA application_id = " + std::to_string(applicationId) +
                         "; PRAGMA user_version = " + std::to_string(schemaVersion);
     execute(database, marker.c_str());
+    return schemaVersion;
 }
 
 VIProject readDatabase(const std::filesystem::path& path) {
     const auto database = openDatabase(path, SQLITE_OPEN_READONLY);
     execute(database.get(), "BEGIN");
-    ensureSchema(database.get(), false);
+    const auto version = ensureSchema(database.get(), false);
 
     VIProject project;
     {
@@ -143,15 +149,19 @@ VIProject readDatabase(const std::filesystem::path& path) {
         }
     }
 
-    auto nodes = prepare(database.get(), "SELECT id, name, type FROM nodes ORDER BY position");
-    std::unordered_set<std::string> ids;
-    while (nextRow(nodes.get())) {
-        VIProjectNode node{readText(nodes.get(), 0), readText(nodes.get(), 1), readText(nodes.get(), 2)};
-        validateNode(node);
-        if (!ids.insert(node.id).second) {
-            throw std::runtime_error("Duplicate node ID in project database");
+    if (version >= 2) {
+        auto tasks = prepare(database.get(), "SELECT id, selected FROM tasks ORDER BY position");
+        std::unordered_set<std::string> taskIds;
+        while (nextRow(tasks.get())) {
+            auto id = readText(tasks.get(), 0);
+            const auto selected = sqlite3_column_int64(tasks.get(), 1);
+            if (id.empty() || !taskIds.insert(id).second ||
+                sqlite3_column_type(tasks.get(), 1) != SQLITE_INTEGER ||
+                (selected != 0 && selected != 1)) {
+                throw std::runtime_error("Invalid task record in project database");
+            }
+            project.tasks.push_back({std::move(id), selected == 1});
         }
-        project.nodes.push_back(std::move(node));
     }
     execute(database.get(), "COMMIT");
     return project;
@@ -162,12 +172,6 @@ VIProject readDatabase(const std::filesystem::path& path) {
 void validateProjectName(std::string_view name) {
     if (name.empty()) {
         throw std::invalid_argument("Project name must not be empty");
-    }
-}
-
-void validateNode(const VIProjectNode& node) {
-    if (node.id.empty() || node.name.empty()) {
-        throw std::invalid_argument("Project node ID and name must not be empty");
     }
 }
 
@@ -183,18 +187,18 @@ void writeProject(const std::filesystem::path& path, const VIProject& project) {
     // SQLite 在事务提交后才公开整份数据，关闭连接时会回滚未提交的修改。
     execute(database.get(), "BEGIN IMMEDIATE");
     ensureSchema(database.get(), true);
-    execute(database.get(), "DELETE FROM nodes; DELETE FROM project;");
+    execute(database.get(), "DELETE FROM tasks; DELETE FROM project;");
 
     auto record = prepare(database.get(), "INSERT INTO project(id, name) VALUES (1, ?)");
     bindText(record.get(), 1, project.name);
     insert(record.get());
 
-    auto nodes = prepare(database.get(), "INSERT INTO nodes(id, name, type) VALUES (?, ?, ?)");
-    for (const auto& node : project.nodes) {
-        bindText(nodes.get(), 1, node.id);
-        bindText(nodes.get(), 2, node.name);
-        bindText(nodes.get(), 3, node.type);
-        insert(nodes.get());
+    auto tasks = prepare(database.get(), "INSERT INTO tasks(id, selected) VALUES (?, ?)");
+    for (const auto& task : project.tasks) {
+        bindText(tasks.get(), 1, task.id);
+        check(database.get(), sqlite3_bind_int(tasks.get(), 2, task.selected), SQLITE_OK,
+              "Cannot bind task selection");
+        insert(tasks.get());
     }
     execute(database.get(), "COMMIT");
 }

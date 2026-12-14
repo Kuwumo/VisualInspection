@@ -1,4 +1,12 @@
+add_executable(VICoreVersionTests VICoreVersionTests.cpp)
+target_link_libraries(VICoreVersionTests PRIVATE VICore)
+add_test(NAME VICoreVersionTests COMMAND VICoreVersionTests)
+
 add_executable(VITaskTests VITaskTests.cpp)
-target_link_libraries(VITaskTests PRIVATE VICore Threads::Threads)
+target_link_libraries(VITaskTests PRIVATE VICoreInternal)
 add_test(NAME VITaskTests COMMAND VITaskTests)
 set_tests_properties(VITaskTests PROPERTIES TIMEOUT 20)
+
+add_executable(VIProjectStorageTests VIProjectStorageTests.cpp)
+target_link_libraries(VIProjectStorageTests PRIVATE VICoreInternal)
+add_test(NAME VIProjectStorageTests COMMAND VIProjectStorageTests)

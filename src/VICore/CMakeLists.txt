@@ -1,22 +1,29 @@
-# VICore 动态库包含运行时任务、工程管理和 SQLite 工程文件读写。
-# 将头文件列入目标，便于在 Visual Studio 等 IDE 中查看模块结构。
-add_library(VICore SHARED
-    VICore.cpp
-    VICore.h
+# 动态库和单元测试复用内部实现，内部类无需导出。
+add_library(VICoreInternal OBJECT
     VITask.cpp
     VITask.h
     VIProject.h
+    VIProjectRuntime.cpp
+    VIProjectRuntime.h
     VIProjectManager.cpp
     VIProjectManager.h
     VIProjectStorage.cpp
     VIProjectStorage.h
 )
+target_compile_features(VICoreInternal PUBLIC cxx_std_17)
+target_link_libraries(VICoreInternal PUBLIC VIBase::VIBase vi_sqlite3 Threads::Threads)
+set_target_properties(VICoreInternal PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN YES
+)
+
+add_library(VICore SHARED VICore.cpp VICore.h)
+target_link_libraries(VICore PRIVATE VICoreInternal)
+
 # 对使用公开头文件的目标传递 C++17 要求。版本宏仅用于编译 VICore。
 target_compile_features(VICore PUBLIC cxx_std_17)
-target_compile_definitions(VICore PRIVATE VISUALINSPECTION_CORE_VERSION="0.0.1.0")
-
-# SQLite3 作为 VICore 的私有实现依赖，以静态库形式链接到 VICore。
-target_link_libraries(VICore PUBLIC VIBase::VIBase PRIVATE vi_sqlite3 Threads::Threads)
+target_compile_definitions(VICore PRIVATE VISUALINSPECTION_CORE_VERSION="0.0.2.0")
 
 # 仅导出 VICore 类，隐藏内部实现及内联符号。
 set_target_properties(VICore PROPERTIES

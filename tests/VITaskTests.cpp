@@ -1,10 +1,14 @@
-#include "VICore/VICore.h"
+﻿// 作者：YJ
+// 修改时间：2026-12-14
+
+#include "VICore/VIProjectManager.h"
 
 #include <functional>
 #include <future>
 #include <iostream>
 #include <set>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -95,33 +99,165 @@ public:
     }
 };
 
-void publicInterface() {
-    check(VICore::version()[0] != '\0', "Missing VICore version");
+const VINode& createProbe(VITask& task, VINodeArgs arguments) {
+    return task.createNode(std::move(arguments), []() -> VINode* { return new Probe; },
+                           [](VINode* node) { delete node; });
+}
+
+void start(VITaskRunner& runner, VITask& task, bool loop) {
+    runner.start([&] { return std::vector<VITask*>{&task}; }, loop);
+}
+
+void projectTasks() {
     Events events;
-    Context context{events};
-    VICore core;
-    core.createProject("Inspection");
-    core.addProjectNode({"a", "Camera", "source"});
-    core.createNode<Probe>(args("a", context));
-    core.updateProjectNode({"a", "Line camera", "source"});
-    check(core.currentProject()->nodes.at(0).name == "Line camera", "Project node update");
-    core.removeProjectNode("a");
-    check(core.currentProject()->nodes.empty() && core.nodeCount() == 1,
-          "Removing a project record must preserve the runtime node");
-    check(core.hasUnsavedChanges() && core.currentPath().empty(), "New project state");
-    core.closeProject(true);
-    check(!core.currentProject(), "Project close");
-    core.removeNode("a");
+    Context producer{events}, consumer{events};
+    VIBasicVariant<std::int32_t> count(1, "count", 0);
+    VIProjectManager manager;
+    VITaskRunner runner;
+    expectError<std::logic_error>([&] { manager.requireProject().createTask("source"); });
+    manager.createProject("Inspection");
+    auto& project = manager.requireProject();
+    project.createTask("source");
+    project.createTask("empty");
+    project.createTask("check");
+    expectError<std::invalid_argument>([&] { project.createTask("source"); });
+    expectError<std::invalid_argument>([&] { project.createTask(""); });
+    expectError<std::out_of_range>([&] { project.setTaskSelected("unknown", true); });
+    const auto& output = createProbe(project.task("source"), args("n", producer));
+    const auto& input = createProbe(project.task("check"), args("n", consumer));
+    auto* original = input.getInput(255);
+    project.task("source").bindOutput("n", 0, &count);
+    project.task("check").bindInput("n", 255, &count);
+    check(output.getOutput(0) == &count && input.getInput(255) == &count, "Shared variable");
+    int reads = 0;
+    producer.run = [&](VINode& node) {
+        ++*static_cast<std::int32_t*>(node.getOutput(0)->data);
+    };
+    consumer.run = [&](VINode& node) {
+        check(*static_cast<std::int32_t*>(node.getInput(255)->data) == ++reads, "Task order");
+    };
+    project.run(runner, false);
+    check(reads == 1 && count.value == 1, "Default selection");
+    project.setTaskSelected("source", false);
+    project.setTaskSelected("check", false);
+    events.clear();
+    project.run(runner, false);
+    check(events.empty(), "No selected nodes");
+    expectError<std::logic_error>([&] { project.run(runner, true); });
+    project.setTaskSelected("source", true);
+    project.run(runner, false);
+    check(count.value == 2 && reads == 1, "Skip unselected task");
+    start(runner, project.task("check"), false);
+    check(reads == 2, "Explicit execution of one task");
+    project.setTaskSelected("check", true);
+    auto consume = consumer.run;
+    consumer.run = [&](VINode& node) {
+        consume(node);
+        if (reads == 5) {
+            runner.stop();
+        }
+    };
+    project.run(runner, true);
+    runner.wait();
+    check(count.value == 5 && reads == 5 && !runner.isRunning(), "Loop whole project");
+    producer.run = [](VINode&) { throw std::runtime_error("source failure"); };
+    project.run(runner, true);
+    expectError<std::runtime_error>([&] { runner.wait(); });
+    check(reads == 5 && events.back() == "n.post", "Project failure must finish cleanup");
+    project.task("check").bindInput("n", 255, nullptr);
+    check(input.getInput(255) == original, "Restore task default");
+    project.removeTask("source");
+    check(events.back() == "n.release" && project.task("check").nodeCount() == 1, "Task removal");
+    expectError<std::out_of_range>([&] { project.task("source").nodeCount(); });
+    project.task("check").removeNode("n");
+    check(project.task("check").nodeCount() == 0, "Remove named task node");
+}
+
+void independentProjects() {
+    Events leftEvents, rightEvents;
+    Context left{leftEvents}, right{rightEvents};
+    VIBasicVariant<std::int32_t> a(1, "count", 0), b(1, "count", 0);
+    VIProjectManager manager;
+    VITaskRunner runner;
+    check(!manager.currentProjectId() && manager.projectIds().empty(), "Empty project collection");
+    auto makeProject = [&](Context& context, VIVariant& value) {
+        context.run = [](VINode& node) {
+            ++*static_cast<std::int32_t*>(node.getOutput(0)->data);
+        };
+        manager.createProject("Same name");
+        manager.requireProject().createTask("task");
+        createProbe(manager.requireProject().task("task"), args("node", context));
+        manager.requireProject().task("task").bindOutput("node", 0, &value);
+        return manager.currentProjectId();
+    };
+    const auto first = makeProject(left, a);
+    const auto* original = manager.currentProject();
+    manager.requireProject().setTaskSelected("task", false);
+    const auto second = makeProject(right, b);
+    check(first && second && first != second &&
+          manager.projectIds() == std::vector<VIProjectId>{first, second}, "Stable project IDs");
+    check(manager.project(first) == original && !original->tasks.at(0).selected &&
+          manager.project(second)->tasks.at(0).selected, "Separate task selection");
+    manager.requireProject().run(runner, false);
+    manager.switchProject(first);
+    manager.requireProject().run(runner, false);
+    check(a.value == 0 && b.value == 1, "Unselected task stayed disabled");
+    manager.requireProject().setTaskSelected("task", true);
+    manager.requireProject().run(runner, false);
+    check(a.value == 1 && b.value == 1, "Binding survived switching");
+    manager.requireProject().rename("Renamed");
+    expectError<std::logic_error>([&] { manager.closeProject(); });
+    check(manager.currentProjectId() == first && manager.hasUnsavedChanges(), "Preserve dirty project");
+    manager.closeProject(true);
+    check(manager.currentProjectId() == second && !manager.project(first) &&
+          leftEvents.back() == "node.release" && rightEvents.back() == "node.post",
+          "Close releases only one project");
+    expectError<std::out_of_range>([&] { manager.switchProject(first); });
+    manager.requireProject().run(runner, false);
+    check(b.value == 2 && manager.requireProject().task("task").nodeCount() == 1, "Surviving project still runnable");
+    manager.closeProject(true);
+    check(!manager.currentProject() && manager.projectIds().empty() && !manager.currentProjectId(),
+          "Closing final project clears current selection");
+}
+
+void stopProject() {
+    Events events;
+    Context first{events}, second{events};
+    std::promise<void> entered, stopped;
+    auto signal = stopped.get_future();
+    first.run = [&](VINode&) {
+        entered.set_value();
+        signal.wait();
+    };
+    first.stop = [&] { stopped.set_value(); };
+    VIProjectManager manager;
+    VITaskRunner runner;
+    manager.createProject("Inspection");
+    auto& project = manager.requireProject();
+    project.createTask("first");
+    project.createTask("second");
+    createProbe(project.task("first"), args("a", first));
+    createProbe(project.task("second"), args("b", second));
+    project.run(runner, true);
+    entered.get_future().wait();
+    expectError<std::logic_error>([&] { VITaskRunner::Edit edit(runner); });
+    expectError<std::logic_error>([&] { project.run(runner, false); });
+    runner.stop();
+    check(events == Events{"a.init", "b.init", "a.pre", "a.run", "a.stop", "a.post"},
+          "Stop must await cleanup and skip later tasks");
+    manager.closeProject(true);
+    check(events.size() == 8, "Close must release both tasks");
 }
 
 void bindings() {
     Events events;
     Context context{events};
     VIBasicVariant<std::int32_t> value(1, "count", 7);
-    VICore task;
-    const auto& a = task.createNode<Probe>(args("a", context));
+    VITask task;
+    VITaskRunner runner;
+    const auto& a = createProbe(task, args("a", context));
     auto* original = a.getOutput(255);
-    const auto& b = task.createNode<Probe>(args("b", context));
+    const auto& b = createProbe(task, args("b", context));
     std::set<VIVariant*> seen;
     for (const auto* node : {&a, &b}) {
         for (std::size_t i = 0; i < 256; ++i) {
@@ -133,7 +269,7 @@ void bindings() {
             }
         }
     }
-    expectError<std::invalid_argument>([&] { task.createNode<Probe>(args("a", context)); });
+    expectError<std::invalid_argument>([&] { createProbe(task, args("a", context)); });
     expectError<std::out_of_range>([&] { task.bindInput("a", 256, &value); });
     expectError<std::out_of_range>([&] { task.removeNode("missing"); });
     check(events == Events{"a.init", "b.init"}, "Initialize on creation");
@@ -148,7 +284,7 @@ void bindings() {
             check(node.getInput(0) == &value && value.value == 8, "Input address and order");
         }
     };
-    task.runOnce();
+    start(runner, task, false);
     check(events == Events{"a.init", "b.init", "a.pre", "a.run", "a.stop", "a.post",
                            "b.pre", "b.run", "b.stop", "b.post"}, "Lifecycle order");
     task.bindOutput("a", 255, nullptr);
@@ -163,13 +299,14 @@ void bindings() {
 void retryInitialization() {
     Events events;
     Context first{events}, second{events};
-    VICore task;
+    VITask task;
+    VITaskRunner runner;
     second.failInit = true;
-    task.createNode<Probe>(args("a", first));
-    task.createNode<Probe>(args("b", second));
+    createProbe(task, args("a", first));
+    createProbe(task, args("b", second));
     check(events == Events{"a.init", "b.init"} && task.nodeCount() == 2, "Keep pending node");
     events.clear();
-    expectError<std::runtime_error>([&] { task.runOnce(); });
+    expectError<std::runtime_error>([&] { start(runner, task, false); });
     check(events == Events{"a.pre", "a.run", "a.stop", "a.post", "b.init"},
           "Retry at the pending node and skip its preProcess on failure");
     events.clear();
@@ -177,11 +314,11 @@ void retryInitialization() {
     int rounds = 0;
     second.run = [&](VINode&) {
         if (++rounds == 2) {
-            task.stop();
+            runner.stop();
         }
     };
-    task.startLoop();
-    task.wait();
+    start(runner, task, true);
+    runner.wait();
     check(events == Events{"a.pre", "a.run", "a.stop", "a.post",
                            "b.init", "b.pre", "b.run", "b.stop", "b.post",
                            "a.pre", "a.run", "a.stop", "a.post",
@@ -189,7 +326,7 @@ void retryInitialization() {
           "Retry once and reuse successful initialization across rounds");
     second.failInit = true;
     events.clear();
-    task.createNode<Probe>(args("pending", second));
+    createProbe(task, args("pending", second));
     task.removeNode("pending");
     check(events == Events{"pending.init", "pending.release"}, "Release pending node on removal");
 }
@@ -197,8 +334,9 @@ void retryInitialization() {
 void errorsAndCleanup() {
     Events events;
     Context first{events}, second{events};
-    VICore task;
-    task.createNode<Probe>(args("a", first));
+    VITask task;
+    VITaskRunner runner;
+    createProbe(task, args("a", first));
     task.createNode(args("b", second), []() -> VINode* { return new Probe; }, [](VINode* node) {
         static_cast<Context*>(node->getNodeArg()->userContext)->events.push_back("b.destroy");
         delete node;
@@ -206,23 +344,23 @@ void errorsAndCleanup() {
     task.initialize();
     check(events == Events{"a.init", "b.init"}, "Skip already initialized nodes");
     first.failPre = true;
-    expectError<std::runtime_error>([&] { task.runOnce(); });
+    expectError<std::runtime_error>([&] { start(runner, task, false); });
     check(events.back() == "a.pre", "Failed preProcess must skip run and postProcess");
     first.failPre = false;
     first.run = [](VINode&) { throw std::range_error("run"); };
     first.failPost = true;
-    task.startLoop();
-    expectError<std::range_error>([&] { task.wait(); });
-    check(!task.isRunning() && events[events.size() - 2] == "a.stop" &&
+    start(runner, task, true);
+    expectError<std::range_error>([&] { runner.wait(); });
+    check(!runner.isRunning() && events[events.size() - 2] == "a.stop" &&
           events.back() == "a.post", "Cleanup after run error");
     first.failPost = false;
     first.run = {};
     first.stop = [] { throw std::runtime_error("stop"); };
     events.clear();
-    expectError<std::runtime_error>([&] { task.runOnce(); });
+    expectError<std::runtime_error>([&] { start(runner, task, false); });
     check(events == Events{"a.pre", "a.run", "a.stop", "a.post"}, "Cleanup after stop error");
     first.stop = {};
-    task.runOnce();
+    start(runner, task, false);
     events.clear();
     second.failRelease = true;
     expectError<std::runtime_error>([&] { task.release(); });
@@ -253,41 +391,42 @@ void cooperativeStop(bool loop) {
             stopped.set_value();
         }
     };
-    VICore task;
-    task.createNode<Probe>(args("a", context));
+    VITask task;
+    VITaskRunner runner;
+    createProbe(task, args("a", context));
     std::future<void> once;
     if (loop) {
-        task.startLoop();
+        start(runner, task, true);
     } else {
-        once = std::async(std::launch::async, [&] { task.runOnce(); });
+        once = std::async(std::launch::async, [&] { start(runner, task, false); });
     }
     entered.get_future().wait();
-    check(task.isRunning(), "Expected active task");
-    expectError<std::logic_error>([&] { task.removeNode("a"); });
-    expectError<std::logic_error>([&] { task.bindInput("a", 0, nullptr); });
-    expectError<std::logic_error>([&] { task.startLoop(); });
-    task.stop();
+    check(runner.isRunning(), "Expected active task");
+    expectError<std::logic_error>([&] { VITaskRunner::Edit edit(runner); });
+    expectError<std::logic_error>([&] { start(runner, task, true); });
+    runner.stop();
     if (once.valid()) {
         once.get();
     }
-    check(!task.isRunning() && events.back() == "a.post" && runs == target && stops == target,
+    check(!runner.isRunning() && events.back() == "a.post" && runs == target && stops == target,
           "Stop must await cleanup");
-    task.stop();
-    context.run = [&](VINode&) { task.stop(); };
-    task.startLoop();
-    task.wait();
+    runner.stop();
+    context.run = [&](VINode&) { runner.stop(); };
+    start(runner, task, true);
+    runner.wait();
     check(events.back() == "a.post" && stops == target + 1, "Stop from worker");
 }
 
 void stopDuringPreProcess() {
     Events events;
     Context context{events};
-    VICore task;
-    context.pre = [&] { task.stop(); };
-    task.createNode<Probe>(args("a", context));
-    task.createNode<Probe>(args("b", context));
+    VITask task;
+    VITaskRunner runner;
+    context.pre = [&] { runner.stop(); };
+    createProbe(task, args("a", context));
+    createProbe(task, args("b", context));
     task.initialize();
-    task.runOnce();
+    start(runner, task, false);
     check(events == Events{"a.init", "b.init", "a.pre", "a.post"},
           "Stop during preProcess must clean up and skip later nodes");
 }
@@ -303,10 +442,11 @@ void destroyRunningTask() {
     };
     context.stop = [&] { stopped.set_value(); };
     {
-        VICore task;
-        task.createNode<Probe>(args("a", context));
+        VITask task;
+        VITaskRunner runner;
+        createProbe(task, args("a", context));
         task.initialize();
-        task.startLoop();
+        start(runner, task, true);
         entered.get_future().wait();
     }
     check(events == Events{"a.init", "a.pre", "a.run", "a.stop", "a.post", "a.release"},
@@ -316,7 +456,9 @@ void destroyRunningTask() {
 
 int main() {
     try {
-        publicInterface();
+        projectTasks();
+        independentProjects();
+        stopProject();
         bindings();
         retryInitialization();
         errorsAndCleanup();

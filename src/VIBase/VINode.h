@@ -1,4 +1,7 @@
-﻿#pragma once
+﻿// 作者：YJ
+// 修改时间：2026-12-14
+
+#pragma once
 
 #include "VINodeArgs.h"
 #include "vibase_export.h"
