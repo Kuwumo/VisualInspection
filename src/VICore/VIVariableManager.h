@@ -1,0 +1,63 @@
+﻿// 作者：YJ
+// 修改时间：2026-12-14
+
+#pragma once
+
+#include "VIBase/VIVariant.h"
+
+#include <functional>
+#include <map>
+#include <variant>
+
+namespace vi::core {
+// 一个管理器只负责一个工程或一个任务。ID 在该作用域内从 1 开始分配。
+class VIVariableManager {
+public:
+    using Id = std::uint64_t;
+    struct EnumOptions {
+        VIEnumVariant::Aliases aliases{"0"};
+        VIEnumVariant::Values values{0};
+        std::size_t selected = 0;
+    };
+
+    // 空值表示使用类型默认值。数组通过移动转移元素所有权。
+    using Value = std::variant<std::monostate,
+        std::int8_t, std::uint8_t, std::int16_t, std::uint16_t,
+        std::int32_t, std::uint32_t, std::int64_t, std::uint64_t,
+        float, double, bool, std::string, char,
+        VIArrayVariant::Elements, VIComplexVariant::Bytes, EnumOptions>;
+
+    VIVariableManager() = default;
+    VIVariableManager(const VIVariableManager&) = delete;
+    VIVariableManager& operator=(const VIVariableManager&) = delete;
+
+    VIVariant& create(std::string name, VITypeId type, Value initial = {});
+    // 查询未找到时返回 nullptr。修改名称和值不改变变量对象地址。
+    VIVariant* find(Id id) noexcept;
+    const VIVariant* find(Id id) const noexcept;
+    VIVariant* find(std::string_view name) noexcept;
+    const VIVariant* find(std::string_view name) const noexcept;
+    std::vector<const VIVariant*> list() const;
+    std::size_t size() const noexcept { return variables_.size(); }
+
+    void rename(Id id, std::string name);
+    void setValue(Id id, Value value);
+    void remove(Id id);
+
+private:
+    friend class VIProjectRuntime;
+    friend class VITask;
+    // 所属对象负责检查运行状态。删除时还要解除节点对该变量的引用。
+    VIVariableManager(VIVariant::Scope scope, std::string taskId,
+                      std::function<void(const VIVariant*)> beforeChange)
+        : origin_{scope, std::move(taskId)}, beforeChange_(std::move(beforeChange)) {}
+    bool owns(const VIVariant* variable) const noexcept;
+    void beforeChange(const VIVariant* removing = nullptr) const;
+    void checkName(std::string_view name) const;
+
+    const VIVariant::Origin origin_{};
+    std::function<void(const VIVariant*)> beforeChange_;
+    std::map<Id, std::unique_ptr<VIVariant>> variables_;
+    Id nextId_ = 1;
+};
+}

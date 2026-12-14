@@ -23,10 +23,30 @@ auto requireTaskRecord(VIProject& project, std::string_view id) {
 }
 
 VIProjectRuntime::VIProjectRuntime(VIProject data, bool unsaved)
-    : data_(std::move(data)), dirty_(unsaved) {
+    : data_(std::move(data)), dirty_(unsaved),
+      variables_(VIVariant::Scope::Project, {}, [this](const VIVariant* removing) {
+          if (isRunning()) {
+              throw std::logic_error("Cannot edit variables in a running project");
+          }
+          if (removing) {
+              for (auto& pair : tasks_) {
+                  pair.second.unbind(*removing);
+              }
+          }
+      }) {
     for (const auto& record : data_.tasks) {
-        tasks_.try_emplace(record.id);
+        attachTask(record.id);
     }
+}
+
+void VIProjectRuntime::attachTask(const std::string& id) {
+    auto& task = tasks_.try_emplace(id, id).first->second;
+    task.projectVariables_ = &variables_;
+}
+
+bool VIProjectRuntime::isRunning() const noexcept {
+    return std::any_of(tasks_.begin(), tasks_.end(),
+                       [](const auto& pair) { return pair.second.isRunning(); });
 }
 
 void VIProjectRuntime::rename(std::string name) {
@@ -44,7 +64,7 @@ void VIProjectRuntime::createTask(std::string id) {
     }
     records.push_back({std::move(id)});
     try {
-        tasks_.try_emplace(records.back().id);
+        attachTask(records.back().id);
     } catch (...) {
         records.pop_back();
         throw;

@@ -5,6 +5,7 @@
 
 #include "VIBase/VINode.h"
 #include "VIBase/VIVariant.h"
+#include "VIVariableManager.h"
 
 #include <functional>
 #include <memory>
@@ -19,6 +20,7 @@ public:
     using DestroyNode = void (*)(VINode*);
 
     VITask();
+    explicit VITask(std::string id);
     ~VITask();
     VITask(const VITask&) = delete;
     VITask& operator=(const VITask&) = delete;
@@ -29,8 +31,14 @@ public:
     const VINode& createNode(VINodeArgs args, CreateNode create, DestroyNode destroy);
     void removeNode(std::string_view id);
     std::size_t nodeCount() const noexcept;
+    bool isRunning() const noexcept;
 
-    // 借用工程变量的地址，调用方保证其有效至解除绑定或节点销毁。nullptr 恢复默认变量。
+    std::string_view id() const noexcept { return variables_.origin_.taskId; }
+    // 任务变量只供本任务的节点使用，随任务一起释放。
+    VIVariableManager& variables() noexcept { return variables_; }
+    const VIVariableManager& variables() const noexcept { return variables_; }
+
+    // 只允许绑定所属工程或本任务持有的顶层变量。nullptr 解除绑定并恢复默认变量。
     void bindInput(std::string_view id, std::size_t index, VIVariant* variable);
     void bindOutput(std::string_view id, std::size_t index, VIVariant* variable);
 
@@ -40,7 +48,14 @@ public:
 
 private:
     friend class VITaskRunner;
+    friend class VIProjectRuntime;
+    void requireIdle() const;
+    void validateBinding(const VIVariant* variable) const;
+    void unbind(const VIVariant& variable) noexcept;
     struct Impl;
+    const VIVariableManager* projectVariables_ = nullptr;
+    // 先销毁节点，再销毁其引用的变量。
+    VIVariableManager variables_;
     std::unique_ptr<Impl> impl_;
 };
 

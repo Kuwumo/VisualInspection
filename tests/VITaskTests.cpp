@@ -111,12 +111,13 @@ void start(VITaskRunner& runner, VITask& task, bool loop) {
 void projectTasks() {
     Events events;
     Context producer{events}, consumer{events};
-    VIBasicVariant<std::int32_t> count(1, "count", 0);
     VIProjectManager manager;
     VITaskRunner runner;
     expectError<std::logic_error>([&] { manager.requireProject().createTask("source"); });
     manager.createProject("Inspection");
     auto& project = manager.requireProject();
+    auto& count = dynamic_cast<VIBasicVariant<std::int32_t>&>(
+        project.variables().create("count", VITypeId::Int32));
     project.createTask("source");
     project.createTask("empty");
     project.createTask("check");
@@ -176,24 +177,28 @@ void projectTasks() {
 void independentProjects() {
     Events leftEvents, rightEvents;
     Context left{leftEvents}, right{rightEvents};
-    VIBasicVariant<std::int32_t> a(1, "count", 0), b(1, "count", 0);
     VIProjectManager manager;
     VITaskRunner runner;
     check(!manager.currentProjectId() && manager.projectIds().empty(), "Empty project collection");
-    auto makeProject = [&](Context& context, VIVariant& value) {
+    auto makeProject = [&](Context& context) {
         context.run = [](VINode& node) {
             ++*static_cast<std::int32_t*>(node.getOutput(0)->data);
         };
         manager.createProject("Same name");
-        manager.requireProject().createTask("task");
-        createProbe(manager.requireProject().task("task"), args("node", context));
-        manager.requireProject().task("task").bindOutput("node", 0, &value);
-        return manager.currentProjectId();
+        auto& project = manager.requireProject();
+        auto& value = dynamic_cast<VIBasicVariant<std::int32_t>&>(
+            project.variables().create("count", VITypeId::Int32));
+        project.createTask("task");
+        createProbe(project.task("task"), args("node", context));
+        project.task("task").bindOutput("node", 0, &value);
+        return &value;
     };
-    const auto first = makeProject(left, a);
+    const auto* a = makeProject(left);
+    const auto first = manager.currentProjectId();
     const auto* original = manager.currentProject();
     manager.requireProject().setTaskSelected("task", false);
-    const auto second = makeProject(right, b);
+    const auto* b = makeProject(right);
+    const auto second = manager.currentProjectId();
     check(first && second && first != second &&
           manager.projectIds() == std::vector<VIProjectId>{first, second}, "Stable project IDs");
     check(manager.project(first) == original && !original->tasks.at(0).selected &&
@@ -201,10 +206,10 @@ void independentProjects() {
     manager.requireProject().run(runner, false);
     manager.switchProject(first);
     manager.requireProject().run(runner, false);
-    check(a.value == 0 && b.value == 1, "Unselected task stayed disabled");
+    check(a->value == 0 && b->value == 1, "Unselected task stayed disabled");
     manager.requireProject().setTaskSelected("task", true);
     manager.requireProject().run(runner, false);
-    check(a.value == 1 && b.value == 1, "Binding survived switching");
+    check(a->value == 1 && b->value == 1, "Binding survived switching");
     manager.requireProject().rename("Renamed");
     expectError<std::logic_error>([&] { manager.closeProject(); });
     check(manager.currentProjectId() == first && manager.hasUnsavedChanges(), "Preserve dirty project");
@@ -214,7 +219,7 @@ void independentProjects() {
           "Close releases only one project");
     expectError<std::out_of_range>([&] { manager.switchProject(first); });
     manager.requireProject().run(runner, false);
-    check(b.value == 2 && manager.requireProject().task("task").nodeCount() == 1, "Surviving project still runnable");
+    check(b->value == 2 && manager.requireProject().task("task").nodeCount() == 1, "Surviving project still runnable");
     manager.closeProject(true);
     check(!manager.currentProject() && manager.projectIds().empty() && !manager.currentProjectId(),
           "Closing final project clears current selection");
@@ -252,8 +257,9 @@ void stopProject() {
 void bindings() {
     Events events;
     Context context{events};
-    VIBasicVariant<std::int32_t> value(1, "count", 7);
     VITask task;
+    auto& value = dynamic_cast<VIBasicVariant<std::int32_t>&>(
+        task.variables().create("count", VITypeId::Int32, std::int32_t{7}));
     VITaskRunner runner;
     const auto& a = createProbe(task, args("a", context));
     auto* original = a.getOutput(255);

@@ -23,25 +23,35 @@ VITypeId checkedComplexType(VITypeId type) {
 VIVariant::VIVariant(std::uint64_t id, std::string name, VITypeCategory category, VITypeId type) noexcept
     : typeInfo_(category, type), id_(id), name_(std::move(name)) {}
 
-// 复制或移动构造的是独立变量，原对象仍属于原父变量。
+// 复制或移动构造得到独立对象，不继承变量表归属和父链接。
 VIVariant::VIVariant(const VIVariant& other)
     : typeInfo_(other.typeInfo_), id_(other.id_), name_(other.name_) {}
 
 VIVariant::VIVariant(VIVariant&& other) noexcept
-    : typeInfo_(other.typeInfo_), id_(other.id_), name_(std::move(other.name_)) {}
+    : typeInfo_(other.typeInfo_), id_(other.id_) {
+    if (!other.origin_) {
+        name_ = std::move(other.name_);
+    }
+}
 
-// 赋值只转移变量信息，目标对象保留自己的数据指针和父链接。
+// 受管变量赋值时只更新载荷，保留目标的作用域、ID 和名称。
 VIVariant& VIVariant::operator=(const VIVariant& other) {
-    name_ = other.name_;
-    typeInfo_ = other.typeInfo_;
-    id_ = other.id_;
+    if (!origin_) {
+        name_ = other.name_;
+        typeInfo_ = other.typeInfo_;
+        id_ = other.id_;
+    }
     return *this;
 }
 
 VIVariant& VIVariant::operator=(VIVariant&& other) noexcept {
-    name_ = std::move(other.name_);
-    typeInfo_ = other.typeInfo_;
-    id_ = other.id_;
+    if (!origin_) {
+        if (!other.origin_) {
+            name_ = std::move(other.name_);
+        }
+        typeInfo_ = other.typeInfo_;
+        id_ = other.id_;
+    }
     return *this;
 }
 

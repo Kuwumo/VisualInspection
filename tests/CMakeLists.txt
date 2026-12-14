@@ -2,6 +2,10 @@ add_executable(VICoreVersionTests VICoreVersionTests.cpp)
 target_link_libraries(VICoreVersionTests PRIVATE VICore)
 add_test(NAME VICoreVersionTests COMMAND VICoreVersionTests)
 
+add_executable(VIVariableManagerTests VIVariableManagerTests.cpp)
+target_link_libraries(VIVariableManagerTests PRIVATE VICoreInternal)
+add_test(NAME VIVariableManagerTests COMMAND VIVariableManagerTests)
+
 add_executable(VITaskTests VITaskTests.cpp)
 target_link_libraries(VITaskTests PRIVATE VICoreInternal)
 add_test(NAME VITaskTests COMMAND VITaskTests)

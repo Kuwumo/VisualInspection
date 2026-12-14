@@ -1,5 +1,7 @@
 # 动态库和单元测试复用内部实现，内部类无需导出。
 add_library(VICoreInternal OBJECT
+    VIVariableManager.cpp
+    VIVariableManager.h
     VITask.cpp
     VITask.h
     VIProject.h

@@ -144,7 +144,10 @@ void roundTrip(int legacyVersion) {
     const auto& tasks = manager.currentProject()->tasks;
     check(tasks.size() == 2 && tasks[0].id == "z" && tasks[0].selected &&
           tasks[1].id == "a" && !tasks[1].selected, "Order and selection after reopen");
-    check(manager.requireProject().task("z").nodeCount() == 0, "Runtime nodes are not persisted");
+    auto& restored = manager.requireProject().task("z");
+    check(restored.nodeCount() == 0, "Runtime nodes are not persisted");
+    auto& local = restored.variables().create("local", vi::core::VITypeId::Bool);
+    check(local.isTaskVariable() && local.taskId() == "z", "Task ownership after reopen");
     manager.requireProject().setTaskSelected("z", true);
     check(!manager.hasUnsavedChanges(), "Same selection must preserve clean state");
     manager.requireProject().setTaskSelected("a", true);

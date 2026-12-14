@@ -60,6 +60,9 @@ void VIProjectManager::switchProject(VIProjectId id) {
 }
 
 void VIProjectManager::closeProject(bool discardUnsavedChanges) {
+    if (current_ && currentEntry().runtime.isRunning()) {
+        throw std::logic_error("Cannot close a running project");
+    }
     if (!discardUnsavedChanges && hasUnsavedChanges()) {
         throw std::logic_error("The current project has unsaved changes");
     }

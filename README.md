@@ -64,7 +64,34 @@ VICore 动态库导出 `vi::core::VICore` 类，目前仅提供静态版本查�
 const char* version = vi::core::VICore::version();
 ```
 
-工程管理、任务执行和 SQLite 存储保留为内部实现。启用 VICore 和 `BUILD_TESTING` 后，可用 `ctest --test-dir build -C Release --output-on-failure` 验证版本接口及内部模块。
+工程管理、任务执行、变量管理和 SQLite 存储保留为内部实现。启用 VICore 和 `BUILD_TESTING` 后，可用 `ctest --test-dir build -C Release --output-on-failure` 验证版本接口及内部模块。
+
+### VICore 内部变量管理
+
+通过 `VIVariant::isProjectVariable()` 和 `isTaskVariable()` 查询变量来源。`taskId()` 返回所属任务的字符串 ID，非任务变量返回空字符串。`id()` 仍是变量自身的数字 ID。工程内的任务沿用工程中的任务 ID，独立任务未指定 ID 时自动生成运行时 ID。
+
+变量改名和赋值保留目标变量的归属。默认槽位、独立副本和数组子元素没有工程或任务归属。绑定时还会核对所属变量表，即使两个工程内的任务 ID 和变量 ID 相同，也不能跨工程绑定。
+
+`VIProjectRuntime::variables()` 管理工程共享变量，`VITask::variables()` 管理任务私有变量。每个作用域内名称非空且唯一，ID 从 1 开始递增。可以用 `find(id)` 或 `find(name)` 查询，找不到时返回 `nullptr`。`list()` 按创建顺序返回只读指针。变量和绑定只在运行时生效，不写入 `.vipro`。
+
+```cpp
+// 在 VICore 内部使用，project 是当前 VIProjectRuntime，任务与节点已创建。
+auto& shared = project.variables();
+auto& task = project.task("inspect");
+auto& count = shared.create("count", VITypeId::Int32, std::int32_t{0});
+auto& threshold = task.variables().create("threshold", VITypeId::Double, 0.8);
+task.bindOutput("check", 0, &count);
+task.bindInput("check", 0, &threshold);
+shared.rename(count.id(), "accepted");
+shared.setValue(count.id(), std::int32_t{10});
+task.variables().remove(threshold.id());
+```
+
+`create()` 支持 `VITypeId` 中除 `Custom` 外的类型。标量值使用对应宽度的 C++ 类型，字符串使用 `std::string`，结构体使用 `VIComplexVariant::Bytes`，数组通过移动 `VIArrayVariant::Elements` 传入。枚举使用 `VIVariableManager::EnumOptions` 指定别名列表、数值列表和选中下标，省略时只有一个值为 0 的选项。
+
+在控制线程上、任务空闲时编辑变量。改名和赋值保留变量对象地址，载荷地址可能改变。
+
+任务的输入和输出只能绑定本任务或所属工程变量表中的顶层对象。独立任务只能使用自己的变量。外部对象、其他任务的私有变量、其他工程的变量及数组子元素，即使 ID 和名称相同也会被拒绝。绑定失败时抛出 `std::invalid_argument` 并保留原绑定。传入 `nullptr` 解除绑定，或删除已绑定变量，相关槽位会恢复各自的 `Unknown` 变量。
 
 ## VILog 使用
 

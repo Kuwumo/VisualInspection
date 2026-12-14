@@ -19,10 +19,20 @@ namespace vi::core {
 // 变量的公共接口。虚析构会释放具体载荷。
 // 节点从输入和输出槽位取得的变量指针由绑定方管理生命周期。
 struct VIBASE_EXPORT VIVariant {
+    enum class Scope { Unscoped, Project, Task };
+
     virtual ~VIVariant();
 
     std::uint64_t id() const noexcept { return id_; }
     const std::string& name() const noexcept { return name_; }
+    // 归属由变量管理器确定。独立对象和默认槽位没有归属，非任务变量的任务 ID 为空。
+    Scope scope() const noexcept { return origin_ ? origin_->scope : Scope::Unscoped; }
+    bool isProjectVariable() const noexcept { return scope() == Scope::Project; }
+    bool isTaskVariable() const noexcept { return scope() == Scope::Task; }
+    std::string_view taskId() const noexcept {
+        return isTaskVariable() ? std::string_view(origin_->taskId) : std::string_view{};
+    }
+
     const VIType& typeInfo() const noexcept { return typeInfo_; }
     VITypeCategory category() const noexcept { return typeInfo_.category(); }
     VITypeId type() const noexcept { return typeInfo_.type(); }
@@ -45,6 +55,14 @@ protected:
     VIVariant& operator=(VIVariant&& other) noexcept;
 
 private:
+    // 变量管理器维护作用域内的唯一标识和名称，节点只能读取这些元数据。
+    friend class VIVariableManager;
+    // 同一变量表共享一份归属信息，其生命周期覆盖表内所有变量。
+    struct Origin {
+        Scope scope = Scope::Unscoped;
+        std::string taskId;
+    };
+    const Origin* origin_ = nullptr;
     VIType typeInfo_;
     std::uint64_t id_;
     std::string name_;
