@@ -47,6 +47,13 @@ VIVariant& VIVariant::operator=(VIVariant&& other) noexcept {
 
 VIVariant::~VIVariant() = default;
 
+VIUnknownVariant::VIUnknownVariant() noexcept
+    : VIVariant(0, {}, VITypeCategory::Basic, VITypeId::Unknown) {}
+
+std::size_t VIUnknownVariant::byte_length() const noexcept {
+    return 0;
+}
+
 VIBasicVariant<std::string>::VIBasicVariant(std::uint64_t id, std::string name,
                                            std::string_view initialValue)
     : VIVariant(id, std::move(name), VITypeCategory::Basic, VITypeId::String) {

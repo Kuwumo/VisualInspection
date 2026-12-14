@@ -8,16 +8,24 @@ VIVariant* VINode::getInput(std::size_t index) const {
     return inputs_.at(index);
 }
 
-void VINode::setInput(std::size_t index, VIVariant* input) {
-    inputs_.at(index) = input;
-}
-
 VIVariant* VINode::getOutput(std::size_t index) const {
     return outputs_.at(index);
 }
 
-void VINode::setOutput(std::size_t index, VIVariant* output) {
-    outputs_.at(index) = output;
+const std::array<VIVariant*, VINode::inputCount>& VINode::getInputs() const noexcept {
+    return inputs_;
+}
+
+void VINode::setInputs(const std::array<VIVariant*, inputCount>& inputs) noexcept {
+    inputs_ = inputs;
+}
+
+const std::array<VIVariant*, VINode::outputCount>& VINode::getOutputs() const noexcept {
+    return outputs_;
+}
+
+void VINode::setOutputs(const std::array<VIVariant*, outputCount>& outputs) noexcept {
+    outputs_ = outputs;
 }
 
 VINodeArgs* VINode::getNodeArg() const {

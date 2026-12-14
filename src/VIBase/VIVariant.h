@@ -50,6 +50,12 @@ private:
     std::string name_;
 };
 
+// 未引用工程变量时，每个节点槽位使用独立的空变量。
+struct VIBASE_EXPORT VIUnknownVariant final : VIVariant {
+    VIUnknownVariant() noexcept;
+    std::size_t byte_length() const noexcept override;
+};
+
 template <typename T>
 struct VIBasicVariant final : VIVariant {
     static_assert(detail::basicTypeId<T> != VITypeId::Unknown, "Unsupported VIBasicVariant type");

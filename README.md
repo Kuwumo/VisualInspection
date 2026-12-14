@@ -25,7 +25,7 @@ cmake --build build --config Release
 
 程序入口位于 `src/main.cpp`。基础模块位于 `src/VIBase/`，核心模块位于 `src/VICore/`，日志模块位于 `src/VILog/`，各自管理公开头文件、实现和 CMake 配置。主程序链接已启用的模块，日志模块使用 spdlog。
 
-`VISUALINSPECTION_BUILD_VIBASE`、`VISUALINSPECTION_BUILD_VICORE` 和 `VISUALINSPECTION_BUILD_VILOG` 默认均为 `ON`，可分别设为 `OFF`。例如，以下配置构建主程序、`VIBase` 和 `VICore`。
+`VISUALINSPECTION_BUILD_VIBASE`、`VISUALINSPECTION_BUILD_VICORE` 和 `VISUALINSPECTION_BUILD_VILOG` 默认均为 `ON`。VICore 公开链接 VIBase 动态库，启用 VICore 时会自动构建 VIBase。例如，以下配置构建主程序、`VIBase` 和 `VICore`。
 
 ```sh
 cmake -S . -B build -DVISUALINSPECTION_BUILD_VIBASE=ON -DVISUALINSPECTION_BUILD_VICORE=ON -DVISUALINSPECTION_BUILD_VILOG=OFF
@@ -54,27 +54,58 @@ target_link_libraries(MyNode PRIVATE VIBase::VIBase)
 
 节点类继承 `vi::core::VINode` 并实现其生命周期方法。运行时需要让系统能够找到 `VIBase.dll`。宿主、节点 DLL 和 VIBase 需使用兼容的编译器、架构、C++ 运行库和构建配置。输入、输出和节点参数的指针由绑定方管理生命周期。节点 DLL 如需向宿主提供节点对象，应同时提供创建和销毁入口，让对象在创建它的模块内销毁。
 
-## VICore 工程管理
+## VICore 运行时任务
 
-`VIProjectManager` 管理一个当前工程。新建、改名和节点编辑先作用于内存。首次保存时将 `.vipro` 路径传给 `saveProject(path)`，后续可用 `saveProject()` 保存到当前路径。每个 `.vipro` 文件是一个 SQLite3 数据库，工程信息和按顺序排列的节点在同一个事务中提交。
+VICore 动态库仅导出 `vi::core::VICore` 类。包含 `VICore/VICore.h`，通过 `VICore::version()` 查询版本。每个实例管理一个运行时任务和一个可选的当前工程。
+
+`VICore` 按创建顺序管理节点，使用 `VINodeArgs::id` 标识节点。每个节点的 256 个输入和 256 个输出都指向各自的 `VIUnknownVariant`，下标范围为 0 到 255。绑定工程变量后，多个槽位可以直接读写同一个对象。传入 `nullptr` 可恢复原来的空变量。
 
 ```cpp
-#include "VICore/VIProjectManager.h"
+#include "VICore/VICore.h"
+
+// Capture 和 Inspect 是调用方实现的 VINode 派生类。
+template <class Capture, class Inspect>
+void inspect(vi::core::VIVariant& frame) {
+    vi::core::VICore task;
+    task.createNode<Capture>({"Camera", "capture"});
+    task.createNode<Inspect>({"Inspection", "inspect"});
+    task.bindOutput("capture", 0, &frame);
+    task.bindInput("inspect", 0, &frame);
+    task.runOnce();
+}
+```
+
+节点由外部 DLL 创建时，使用 `task.createNode(args, create, destroy)` 传入该 DLL 的创建和销毁函数。任务持有节点和参数副本。调用方需在节点销毁前保持 DLL 已加载，并保证工程变量、预分配内存、日志和上下文在被引用期间地址有效。任务和变量绑定仅在运行时生效，不写入 `.vipro`。
+
+创建节点时，任务绑定参数和默认槽位后立即调用节点的 `initialize()`。若初始化抛出异常，任务保留该节点。每轮运行到该节点时，仅在尚未初始化成功时重试。重试仍失败会结束此次运行并报告异常。更改变量绑定只更新指针，节点应在每轮重新读取槽位。
+
+每个节点依次执行 `preProcess()`、`run()`、`stop()`、`postProcess()`。正常情况下节点的 `stop()` 在 `run()` 返回后调用。调用 `VICore::stop()` 主动停止任务时，节点的 `stop()` 可以与当前的 `run()` 并发执行，每次运行只调用一次。预处理成功后，即使运行或停止抛出异常也会执行后处理。
+
+调用 `startLoop()` 开始后台循环，调用 `stop()` 停止并等待清理完成。仅需等待时调用 `wait()`。后台异常会在等待或停止时传回。任务空闲时调用 `removeNode(id)` 会先释放节点资源，再销毁节点。任务析构时自动停止并释放剩余节点。也可通过 `VICore::initialize()` 和 `VICore::release()` 手动批量初始化或释放资源。
+
+在启用 VICore 和 `BUILD_TESTING` 的构建目录中，可用 `ctest --test-dir build -C Release --output-on-failure` 运行任务测试。
+
+## VICore 工程管理
+
+`VICore` 管理一个当前工程。新建、改名和节点编辑先作用于内存。首次保存时将 `.vipro` 路径传给 `saveProject(path)`，后续可用 `saveProject()` 保存到当前路径。每个 `.vipro` 文件是一个 SQLite3 数据库，工程信息和按顺序排列的节点在同一个事务中提交。
+
+```cpp
+#include "VICore/VICore.h"
 
 void createInspectionProject() {
-    vi::core::VIProjectManager manager;
+    vi::core::VICore manager;
     manager.createProject("Inspection");
-    manager.addNode({"capture", "Camera", "source"});
+    manager.addProjectNode({"capture", "Camera", "source"});
     manager.saveProject("inspection.vipro");
     manager.closeProject();
 
     manager.openProject("inspection.vipro");
-    manager.updateNode({"capture", "Line camera", "source"});
+    manager.updateProjectNode({"capture", "Line camera", "source"});
     manager.saveProject();
 }
 ```
 
-节点通过唯一 ID 添加、修改和删除。`currentProject()` 可查看当前工程，`hasUnsavedChanges()` 可用于提示保存。有未保存修改时，先保存或调用 `closeProject(true)` 放弃修改，再切换工程。
+工程节点使用 `addProjectNode()`、`updateProjectNode()` 和 `removeProjectNode()` 编辑，和运行时任务中的节点分别管理。`currentProject()` 可查看当前工程，`hasUnsavedChanges()` 可用于提示保存。有未保存修改时，先保存或调用 `closeProject(true)` 放弃修改，再切换工程。
 
 启用 VICore 时，CMake 使用 C 编译器构建 `deps/sqlite3/` 内的 SQLite3 源码，并将其静态链接到 VICore。
 

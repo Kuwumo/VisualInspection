@@ -2,7 +2,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(VisualInspection VERSION 0.1.0 LANGUAGES CXX)
 
-# 三个模块独立配置，默认都参与构建。
+# VICore 使用 VIBase 的节点和变量接口，默认三个模块都参与构建。
 # 例如传入 -DVISUALINSPECTION_BUILD_VILOG=OFF 可跳过日志模块。
 option(VISUALINSPECTION_BUILD_VIBASE "Build the VIBase shared library" ON)
 option(VISUALINSPECTION_BUILD_VICORE "Build the VICore shared library" ON)
@@ -24,17 +24,25 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
 add_executable(VisualInspection src/main.cpp)
 target_compile_features(VisualInspection PRIVATE cxx_std_17)
 
-if(VISUALINSPECTION_BUILD_VIBASE)
+if(VISUALINSPECTION_BUILD_VIBASE OR VISUALINSPECTION_BUILD_VICORE)
     add_subdirectory(src/VIBase)
+endif()
+
+if(VISUALINSPECTION_BUILD_VIBASE)
     target_link_libraries(VisualInspection PRIVATE VIBase)
 endif()
 
 if(VISUALINSPECTION_BUILD_VICORE)
     # 先定义仓库内的 SQLite3 静态库，再定义链接它的 VICore 动态库。
     enable_language(C)
+    find_package(Threads REQUIRED)
+    include(CTest)
     add_subdirectory(deps/sqlite3)
     add_subdirectory(src/VICore)
     target_link_libraries(VisualInspection PRIVATE VICore)
+    if(BUILD_TESTING)
+        add_subdirectory(tests)
+    endif()
 endif()
 
 if(VISUALINSPECTION_BUILD_VILOG)
