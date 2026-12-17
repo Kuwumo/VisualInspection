@@ -17,8 +17,17 @@ std::filesystem::path fullPath(const std::filesystem::path& path) {
 }
 }
 
-VIProjectManager::Entry::Entry(VIProject data, std::filesystem::path source)
-    : path(std::move(source)), runtime(std::move(data), path.empty()) {}
+VIProjectManager::Entry::Entry(VIProjectSnapshot data, std::filesystem::path source,
+                               const VITask::Factories& factories)
+    : path(std::move(source)), runtime(std::move(data), path.empty(), factories) {}
+
+void VIProjectManager::registerNodeType(std::string typeKey, VITask::CreateNode create,
+                                        VITask::DestroyNode destroy) {
+    if (typeKey.empty() || !create || !destroy ||
+        !factories_.emplace(std::move(typeKey), VITask::Factory{create, destroy}).second) {
+        throw std::invalid_argument("Expected a unique node type and a factory/destructor pair");
+    }
+}
 
 VIProjectId VIProjectManager::findByPath(const std::filesystem::path& path) const {
     for (const auto& [id, entry] : projects_) {
@@ -31,15 +40,15 @@ VIProjectId VIProjectManager::findByPath(const std::filesystem::path& path) cons
     return 0;
 }
 
-void VIProjectManager::activateNew(VIProject data, std::filesystem::path path) {
+void VIProjectManager::activateNew(VIProjectSnapshot data, std::filesystem::path path) {
     // 文件读取和运行时构造均成功后才切换，原有工程保持原状。
-    projects_.try_emplace(nextId_, std::move(data), std::move(path));
+    projects_.try_emplace(nextId_, std::move(data), std::move(path), factories_);
     current_ = nextId_++;
 }
 
 void VIProjectManager::createProject(std::string name) {
     detail::validateProjectName(name);
-    activateNew({std::move(name), {}}, {});
+    activateNew({{std::move(name), {}, {}}, {}}, {});
 }
 
 void VIProjectManager::openProject(const std::filesystem::path& path) {
@@ -83,12 +92,14 @@ void VIProjectManager::saveProject() {
 void VIProjectManager::saveProject(const std::filesystem::path& path) {
     auto& entry = currentEntry();
     auto destination = fullPath(path);
-    if (auto id = findByPath(destination); id && id != current_) {
+    const auto id = findByPath(destination);
+    if (id && id != current_) {
         throw std::logic_error("Destination is open in another project");
     }
-    detail::writeProject(destination, entry.runtime.data());
+    auto snapshot = entry.runtime.snapshot();
+    detail::writeProject(destination, snapshot, id != current_, entry.runtime.removedKeys_);
     entry.path = std::move(destination);
-    entry.runtime.markSaved();
+    entry.runtime.markSaved(std::move(snapshot.variables));
 }
 
 std::vector<VIProjectId> VIProjectManager::projectIds() const {

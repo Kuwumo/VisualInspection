@@ -2,6 +2,8 @@
 add_library(VICoreInternal OBJECT
     VIVariableManager.cpp
     VIVariableManager.h
+    VIVariableCodec.cpp
+    VIVariableCodec.h
     VITask.cpp
     VITask.h
     VIProject.h
@@ -13,6 +15,7 @@ add_library(VICoreInternal OBJECT
     VIProjectStorage.h
 )
 target_compile_features(VICoreInternal PUBLIC cxx_std_17)
+target_compile_options(VICoreInternal PUBLIC "$<$<CXX_COMPILER_ID:MSVC>:/utf-8>")
 target_link_libraries(VICoreInternal PUBLIC VIBase::VIBase vi_sqlite3 Threads::Threads)
 set_target_properties(VICoreInternal PROPERTIES
     POSITION_INDEPENDENT_CODE ON

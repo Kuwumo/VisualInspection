@@ -1,7 +1,8 @@
 ﻿// 作者：YJ
-// 修改时间：2026-12-14
+// 修改时间：2026-12-17
 
 #include "VITask.h"
+#include "VIProject.h"
 
 #include <algorithm>
 #include <array>
@@ -47,7 +48,6 @@ struct Slots {
 // 单独分配，节点列表扩容、删除时不移动已绑定的参数和变量。
 // node 最后声明，确保销毁节点时所有绑定仍然有效。
 struct TaskNode {
-    const std::string id;
     VINodeArgs args;
     Slots<VINode::inputCount> inputs;
     Slots<VINode::outputCount> outputs;
@@ -56,7 +56,7 @@ struct TaskNode {
     std::unique_ptr<VINode, VITask::DestroyNode> node;
 
     TaskNode(VINodeArgs arg, VITask::CreateNode create, VITask::DestroyNode destroy)
-        : id(arg.id), args(std::move(arg)), node(create(), destroy) {
+        : args(std::move(arg)), node(create(), destroy) {
         if (!node) {
             throw std::runtime_error("Node factory returned null");
         }
@@ -70,6 +70,14 @@ struct TaskNode {
             state = State::Pending;
             node->initialize();
             state = State::Initialized;
+        }
+    }
+
+    void tryInitialize() noexcept {
+        try {
+            initialize();
+        } catch (...) {
+            // 创建时工程变量可能尚未绑定。保留待初始化节点，运行时重试并报告错误。
         }
     }
 
@@ -89,14 +97,45 @@ struct TaskNode {
         }
     }
 };
+
+// 缺失工厂时只保留标识和顺序，不分配实例、槽位或默认变量。
+struct NodeEntry {
+    std::string id;
+    std::string typeKey;
+    std::unique_ptr<TaskNode> instance;
+
+    std::string warning(std::string_view taskId) const {
+        return "Missing node factory: task=" + std::string(taskId) + ", id=" + id + ", typeKey=" + typeKey;
+    }
+
+    TaskNode& requireInstance(std::string_view taskId) const {
+        if (!instance) {
+            throw std::logic_error(warning(taskId));
+        }
+        return *instance;
+    }
+};
+
+template <typename T>
+void moveTo(std::vector<T>& entries, std::size_t from, std::size_t to) {
+    auto first = entries.begin();
+    if (from < to) {
+        std::rotate(first + from, first + from + 1, first + to + 1);
+    } else {
+        std::rotate(first + to, first + from, first + from + 1);
+    }
+}
 }
 
 struct VITask::Impl {
     std::atomic<bool> running{false};
-    std::vector<std::unique_ptr<TaskNode>> nodes;
+    std::vector<NodeEntry> nodes;
+    std::function<VIProjectTask&()> record;
+    bool* dirty = nullptr;
+
     auto find(std::string_view id) {
         return std::find_if(nodes.begin(), nodes.end(),
-                            [id](const auto& entry) { return entry->id == id; });
+                            [id](const auto& entry) { return entry.id == id; });
     }
 
     auto requireNode(std::string_view id) {
@@ -111,7 +150,9 @@ struct VITask::Impl {
         std::exception_ptr error;
         for (auto it = nodes.rbegin(); it != nodes.rend(); ++it) {
             try {
-                (*it)->release();
+                if (it->instance) {
+                    it->instance->release();
+                }
             } catch (...) {
                 if (!error) {
                     error = std::current_exception();
@@ -152,7 +193,11 @@ void VITask::requireIdle() const {
 }
 
 void VITask::unbind(const VIVariant& variable) noexcept {
-    for (auto& entry : impl_->nodes) {
+    for (auto& item : impl_->nodes) {
+        auto& entry = item.instance;
+        if (!entry) {
+            continue;
+        }
         if (entry->inputs.unbind(variable)) {
             entry->node->setInputs(entry->inputs.pointers);
         }
@@ -162,31 +207,122 @@ void VITask::unbind(const VIVariant& variable) noexcept {
     }
 }
 
-const VINode& VITask::createNode(VINodeArgs args, CreateNode create, DestroyNode destroy) {
+void VITask::attachNodes(std::function<VIProjectTask&()> record, bool& dirty, const Factories& factories) {
+    requireIdle();
+    if (!record || impl_->record || !impl_->nodes.empty()) {
+        throw std::logic_error("Expected a new task and its project record");
+    }
+
+    // 先创建全部实例，成功后才初始化。工厂抛错时无需释放半初始化的资源。
+    const auto& definitions = record().nodes;
+    std::vector<NodeEntry> restored;
+    restored.reserve(definitions.size());
+    for (const auto& definition : definitions) {
+        NodeEntry entry{definition.id, definition.typeKey, nullptr};
+        auto it = factories.find(definition.typeKey);
+        if (it != factories.end()) {
+            const auto& factory = it->second;
+            if (!factory.create || !factory.destroy) {
+                throw std::invalid_argument("Expected a factory/destructor pair");
+            }
+            VINodeArgs args;
+            args.id = definition.id;
+            args.name = definition.name;
+            entry.instance = std::make_unique<TaskNode>(std::move(args), factory.create, factory.destroy);
+        }
+        restored.push_back(std::move(entry));
+    }
+    impl_->record = std::move(record);
+    impl_->dirty = &dirty;
+    impl_->nodes = std::move(restored);
+    for (const auto& entry : impl_->nodes) {
+        if (entry.instance) {
+            entry.instance->tryInitialize();
+        }
+    }
+}
+
+const VINode& VITask::createNode(VINodeArgs args, CreateNode create, DestroyNode destroy,
+                                 std::string typeKey) {
     requireIdle();
     if (!create || !destroy || args.id.empty() || impl_->find(args.id) != impl_->nodes.end()) {
         throw std::invalid_argument("Expected a unique node ID and a factory/destructor pair");
     }
-    auto entry = std::make_unique<TaskNode>(std::move(args), create, destroy);
-    impl_->nodes.push_back(std::move(entry));
-    auto& created = *impl_->nodes.back();
-    try {
-        created.initialize();
-    } catch (...) {
-        // 创建时工程变量可能尚未绑定。保留待初始化节点，运行时重试并报告错误。
+    impl_->nodes.push_back({args.id, std::move(typeKey),
+                            std::make_unique<TaskNode>(std::move(args), create, destroy)});
+    auto& entry = impl_->nodes.back();
+    if (impl_->record) {
+        try {
+            impl_->record().nodes.push_back({entry.id, entry.instance->args.name, entry.typeKey});
+        } catch (...) {
+            impl_->nodes.pop_back();
+            throw;
+        }
+        *impl_->dirty = true;
     }
+    auto& created = *entry.instance;
+    created.tryInitialize();
     return *created.node;
 }
 
 void VITask::removeNode(std::string_view id) {
     requireIdle();
     auto it = impl_->requireNode(id);
-    (*it)->release();
+    if (it->instance) {
+        it->instance->release();
+    }
+    if (impl_->record) {
+        auto& definitions = impl_->record().nodes;
+        definitions.erase(definitions.begin() + (it - impl_->nodes.begin()));
+        *impl_->dirty = true;
+    }
     impl_->nodes.erase(it);
+}
+
+void VITask::renameNode(std::string_view id, std::string name) {
+    requireIdle();
+    auto it = impl_->requireNode(id);
+    if (impl_->record) {
+        auto& stored = impl_->record().nodes.at(it - impl_->nodes.begin());
+        if (stored.name != name) {
+            stored.name = name;
+            *impl_->dirty = true;
+        }
+    }
+    if (it->instance) {
+        it->instance->args.name = std::move(name);
+    }
+}
+
+void VITask::moveNode(std::string_view id, std::size_t index) {
+    requireIdle();
+    auto it = impl_->requireNode(id);
+    if (index >= impl_->nodes.size()) {
+        throw std::out_of_range("Task node index out of range");
+    }
+    const auto from = static_cast<std::size_t>(it - impl_->nodes.begin());
+    if (from == index) {
+        return;
+    }
+    if (impl_->record) {
+        moveTo(impl_->record().nodes, from, index);
+        *impl_->dirty = true;
+    }
+    moveTo(impl_->nodes, from, index);
 }
 
 std::size_t VITask::nodeCount() const noexcept {
     return impl_->nodes.size();
+}
+
+std::vector<std::string> VITask::missingNodeWarnings() const {
+    std::vector<std::string> warnings;
+    for (const auto& entry : impl_->nodes) {
+        if (!entry.instance) {
+            warnings.push_back(entry.warning(id()));
+        }
+    }
+    return warnings;
 }
 
 void VITask::validateBinding(const VIVariant* variable) const {
@@ -205,20 +341,22 @@ void VITask::validateBinding(const VIVariant* variable) const {
 
 void VITask::bindInput(std::string_view id, std::size_t index, VIVariant* variable) {
     validateBinding(variable);
-    auto& entry = **impl_->requireNode(id);
+    auto& entry = impl_->requireNode(id)->requireInstance(this->id());
     entry.bind(entry.inputs, index, variable, &VINode::setInputs);
 }
 
 void VITask::bindOutput(std::string_view id, std::size_t index, VIVariant* variable) {
     validateBinding(variable);
-    auto& entry = **impl_->requireNode(id);
+    auto& entry = impl_->requireNode(id)->requireInstance(this->id());
     entry.bind(entry.outputs, index, variable, &VINode::setOutputs);
 }
 
 void VITask::initialize() {
     requireIdle();
     for (auto& entry : impl_->nodes) {
-        entry->initialize();
+        if (entry.instance) {
+            entry.instance->initialize();
+        }
     }
 }
 
@@ -260,7 +398,7 @@ struct VITaskRunner::Impl {
                 }
                 activeTasks.push_back(task);
                 for (const auto& entry : task->impl_->nodes) {
-                    plan.push_back(entry.get());
+                    plan.push_back(&entry.requireInstance(task->id()));
                 }
             }
         } catch (...) {

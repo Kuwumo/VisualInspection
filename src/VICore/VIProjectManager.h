@@ -12,6 +12,8 @@ namespace vi::core {
 // 只管理已打开的工程、当前工程和文件路径。
 class VIProjectManager {
 public:
+    // 在打开工程前注册。宿主需保证工厂和销毁函数在节点生命周期内有效。
+    void registerNodeType(std::string typeKey, VITask::CreateNode create, VITask::DestroyNode destroy);
     void createProject(std::string name);
     void openProject(const std::filesystem::path& path);
     void switchProject(VIProjectId id);
@@ -29,15 +31,16 @@ public:
 
 private:
     struct Entry {
-        Entry(VIProject data, std::filesystem::path source);
+        Entry(VIProjectSnapshot data, std::filesystem::path source, const VITask::Factories& factories);
         std::filesystem::path path;
         VIProjectRuntime runtime;
     };
 
     Entry& currentEntry();
     VIProjectId findByPath(const std::filesystem::path& path) const;
-    void activateNew(VIProject data, std::filesystem::path path);
+    void activateNew(VIProjectSnapshot data, std::filesystem::path path);
 
+    VITask::Factories factories_;
     std::map<VIProjectId, Entry> projects_;
     VIProjectId current_ = 0;
     VIProjectId nextId_ = 1;

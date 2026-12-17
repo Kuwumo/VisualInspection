@@ -4,6 +4,7 @@
 #pragma once
 
 #include "VIBase/VIVariant.h"
+#include "VIProject.h"
 
 #include <functional>
 #include <map>
@@ -31,7 +32,12 @@ public:
     VIVariableManager(const VIVariableManager&) = delete;
     VIVariableManager& operator=(const VIVariableManager&) = delete;
 
-    VIVariant& create(std::string name, VITypeId type, Value initial = {});
+    VIVariant& create(std::string name, VITypeId type, Value initial = {}, bool temporary = false);
+    // 构造无归属的值（如反序列化的数组元素），不在管理器内分配 ID。
+    static std::unique_ptr<VIVariant> makeValue(Id id, std::string name, VITypeId type, Value initial);
+    bool isTemporary(Id id) const noexcept { return initialValues_.count(id) != 0; }
+    // 普通赋值只改变运行值；配置初值仅供临时变量下次打开时使用。
+    void setInitialValue(Id id, Value initial);
     // 查询未找到时返回 nullptr。修改名称和值不改变变量对象地址。
     VIVariant* find(Id id) noexcept;
     const VIVariant* find(Id id) const noexcept;
@@ -54,10 +60,13 @@ private:
     bool owns(const VIVariant* variable) const noexcept;
     void beforeChange(const VIVariant* removing = nullptr) const;
     void checkName(std::string_view name) const;
+    void restore(const VIStoredVariable& record);
+    void appendSnapshot(std::vector<VIStoredVariable>& output) const;
 
     const VIVariant::Origin origin_{};
     std::function<void(const VIVariant*)> beforeChange_;
     std::map<Id, std::unique_ptr<VIVariant>> variables_;
+    std::map<Id, VIStoredValue> initialValues_;
     Id nextId_ = 1;
 };
 }

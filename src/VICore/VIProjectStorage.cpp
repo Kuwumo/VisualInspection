@@ -1,22 +1,89 @@
 ﻿// 作者：YJ
-// 修改时间：2026-12-14
+// 修改时间：2026-12-17
 
 #include "VIProjectStorage.h"
+#include "VIVariableCodec.h"
 
 #include <sqlite3.h>
 
 #include <cctype>
-#include <limits>
+#include <charconv>
 #include <memory>
 #include <stdexcept>
+#include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
 namespace vi::core::detail {
 namespace {
 constexpr int applicationId = 0x56495052; // VIPR
-constexpr int schemaVersion = 3;
+constexpr int schemaVersion = 4;
 constexpr int busyTimeoutMs = 2000;
+
+constexpr auto createSchema = R"sql(
+CREATE TABLE project (
+    key   TEXT NOT NULL PRIMARY KEY CHECK (typeof(key) = 'text' AND key <> ''),
+    value NOT NULL CHECK (typeof(value) IN ('text', 'blob')
+                          AND (key <> 'name' OR (typeof(value) = 'text' AND value <> '')))
+);
+
+CREATE TABLE tasks (
+    id         TEXT NOT NULL PRIMARY KEY CHECK (id <> ''),
+    position   INTEGER NOT NULL UNIQUE
+               CHECK (typeof(position) = 'integer' AND position > 0),
+    selected   INTEGER NOT NULL DEFAULT 1 CHECK (selected IN (0, 1))
+);
+
+CREATE TABLE task_nodes (
+    task_id  TEXT NOT NULL,
+    id       TEXT NOT NULL CHECK (id <> ''),
+    position INTEGER NOT NULL
+             CHECK (typeof(position) = 'integer' AND position > 0),
+    name     TEXT NOT NULL DEFAULT '',
+    type_key TEXT NOT NULL CHECK (type_key <> ''),
+    PRIMARY KEY (task_id, id),
+    UNIQUE (task_id, position),
+    FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+);
+
+CREATE TABLE variables (
+    is_project   INTEGER NOT NULL CHECK (is_project IN (0, 1)),
+    is_task      INTEGER NOT NULL CHECK (is_task IN (0, 1)),
+    task_id      TEXT REFERENCES tasks(id) ON DELETE CASCADE,
+    id           TEXT NOT NULL CHECK (
+                     typeof(id) = 'text' AND instr(id, char(0)) = 0
+                     AND id GLOB '[1-9]*' AND id NOT GLOB '*[^0-9]*'
+                     AND (length(id) < 20 OR (length(id) = 20 AND id <= '18446744073709551615'))
+                 ),
+    name         TEXT NOT NULL CHECK (typeof(name) = 'text' AND name <> ''),
+    category     INTEGER NOT NULL,
+    type_id      INTEGER NOT NULL CHECK (typeof(type_id) = 'integer'),
+    is_temporary INTEGER NOT NULL DEFAULT 0 CHECK (is_temporary IN (0, 1)),
+    value,
+    CHECK (is_project + is_task = 1),
+    CHECK ((is_project = 1 AND task_id IS NULL)
+        OR (is_task = 1 AND typeof(task_id) = 'text' AND task_id <> '')),
+    CHECK ((category = 1 AND type_id BETWEEN 0 AND 13)
+        OR (category = 2 AND type_id IN (100, 101, 102))),
+    CHECK (
+           (type_id = 0 AND value IS NULL)
+        OR (type_id BETWEEN 1 AND 7 AND typeof(value) = 'integer')
+        OR (type_id = 8 AND typeof(value) = 'text')
+        OR (type_id IN (9, 10) AND typeof(value) = 'real')
+        OR (type_id = 9 AND typeof(value) = 'blob' AND length(value) = 4)
+        OR (type_id = 10 AND typeof(value) = 'blob' AND length(value) = 8)
+        OR (type_id = 11 AND typeof(value) = 'integer' AND value IN (0, 1))
+        OR (type_id = 12 AND typeof(value) IN ('text', 'blob'))
+        OR (type_id = 13 AND typeof(value) = 'integer' AND value BETWEEN 0 AND 255)
+        OR (category = 2 AND typeof(value) = 'blob')
+    )
+);
+
+CREATE UNIQUE INDEX variables_owner_id ON variables (COALESCE(task_id, ''), id);
+CREATE UNIQUE INDEX variables_owner_name ON variables (COALESCE(task_id, ''), name);
+CREATE INDEX variables_task ON variables (task_id);
+)sql";
 
 using Database = std::unique_ptr<sqlite3, decltype(&sqlite3_close)>;
 using Statement = std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>;
@@ -38,6 +105,11 @@ void check(sqlite3* database, int result, int expected, const char* operation) {
     }
 }
 
+void execute(sqlite3* database, const char* sql) {
+    check(database, sqlite3_exec(database, sql, nullptr, nullptr, nullptr), SQLITE_OK,
+          "Cannot execute project database statement");
+}
+
 Database openDatabase(const std::filesystem::path& path, int flags) {
     sqlite3* handle = nullptr;
     const auto result = sqlite3_open_v2(path.u8string().c_str(), &handle, flags, nullptr);
@@ -45,12 +117,8 @@ Database openDatabase(const std::filesystem::path& path, int flags) {
     check(handle, result, SQLITE_OK, "Cannot open project database");
     check(handle, sqlite3_busy_timeout(handle, busyTimeoutMs), SQLITE_OK,
           "Cannot set SQLite busy timeout");
+    execute(handle, "PRAGMA foreign_keys = ON");
     return database;
-}
-
-void execute(sqlite3* database, const char* sql) {
-    check(database, sqlite3_exec(database, sql, nullptr, nullptr, nullptr), SQLITE_OK,
-          "Cannot execute project database statement");
 }
 
 Statement prepare(sqlite3* database, const char* sql) {
@@ -70,101 +138,373 @@ bool nextRow(sqlite3_stmt* statement) {
     return false;
 }
 
-int readInteger(sqlite3* database, const char* sql) {
+void requireType(sqlite3_stmt* statement, int column, int type) {
+    if (sqlite3_column_type(statement, column) != type) {
+        throw std::runtime_error(std::string("Invalid SQLite type for ") +
+                                 sqlite3_column_name(statement, column));
+    }
+}
+
+std::int64_t readInteger(sqlite3_stmt* statement, int column) {
+    requireType(statement, column, SQLITE_INTEGER);
+    return sqlite3_column_int64(statement, column);
+}
+
+bool readFlag(sqlite3_stmt* statement, int column) {
+    const auto value = readInteger(statement, column);
+    if (value != 0 && value != 1) {
+        throw std::runtime_error(std::string("Expected 0 or 1 for ") +
+                                 sqlite3_column_name(statement, column));
+    }
+    return value == 1;
+}
+
+std::int64_t scalar(sqlite3* database, const char* sql) {
     auto statement = prepare(database, sql);
     if (!nextRow(statement.get())) {
         throw std::runtime_error("Missing project database metadata");
     }
-    return sqlite3_column_int(statement.get(), 0);
+    return readInteger(statement.get(), 0);
 }
 
 std::string readText(sqlite3_stmt* statement, int column) {
-    if (sqlite3_column_type(statement, column) != SQLITE_TEXT) {
-        throw std::runtime_error("Invalid text field in project database");
-    }
+    requireType(statement, column, SQLITE_TEXT);
     const auto* value = sqlite3_column_text(statement, column);
     if (!value) {
         throw std::runtime_error("Cannot read project database text");
     }
-    return {reinterpret_cast<const char*>(value),
-            static_cast<std::size_t>(sqlite3_column_bytes(statement, column))};
-}
-
-void bindText(sqlite3_stmt* statement, int index, const std::string& value) {
-    if (value.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-        throw std::invalid_argument("Project text field exceeds the SQLite size limit");
+    std::string text(reinterpret_cast<const char*>(value),
+                     static_cast<std::size_t>(sqlite3_column_bytes(statement, column)));
+    if (!isValidUtf8(text)) {
+        throw std::runtime_error(std::string("Invalid UTF-8 in ") + sqlite3_column_name(statement, column));
     }
-    const auto result = sqlite3_bind_text(statement, index, value.c_str(),
-                                          static_cast<int>(value.size()), SQLITE_TRANSIENT);
-    check(sqlite3_db_handle(statement), result, SQLITE_OK, "Cannot bind project database text");
+    return text;
 }
 
-void insert(sqlite3_stmt* statement) {
+VIBytes readBlob(sqlite3_stmt* statement, int column) {
+    requireType(statement, column, SQLITE_BLOB);
+    const auto* data = static_cast<const std::uint8_t*>(sqlite3_column_blob(statement, column));
+    const auto size = sqlite3_column_bytes(statement, column);
+    if (!data) {
+        if (size || sqlite3_errcode(sqlite3_db_handle(statement)) == SQLITE_NOMEM) {
+            throw std::runtime_error("Cannot read project database blob");
+        }
+        return {};
+    }
+    return VIBytes(data, data + size);
+}
+
+VIStoredValue readValue(sqlite3_stmt* statement, int column) {
+    switch (sqlite3_column_type(statement, column)) {
+    case SQLITE_NULL: return std::monostate{};
+    case SQLITE_INTEGER: return readInteger(statement, column);
+    case SQLITE_FLOAT: return sqlite3_column_double(statement, column);
+    case SQLITE_TEXT: return readText(statement, column);
+    case SQLITE_BLOB: return readBlob(statement, column);
+    default: throw std::runtime_error("Invalid SQLite storage class");
+    }
+}
+
+template<typename T>
+void bindField(sqlite3_stmt* statement, int index, const T& value) {
+    int result;
+    if constexpr (std::is_integral_v<T> || std::is_enum_v<T>) {
+        result = sqlite3_bind_int64(statement, index, static_cast<sqlite3_int64>(value));
+    } else if constexpr (std::is_same_v<T, double>) {
+        result = sqlite3_bind_double(statement, index, value);
+    } else if constexpr (std::is_same_v<T, std::string>) {
+        if (!isValidUtf8(value)) {
+            throw std::runtime_error("Invalid UTF-8 text in project data");
+        }
+        result = sqlite3_bind_text64(statement, index, value.c_str(), value.size(),
+                                     SQLITE_TRANSIENT, SQLITE_UTF8);
+    } else if constexpr (std::is_same_v<T, VIBytes>) {
+        // 空容器的 data() 可能为 nullptr，不能让 SQLite 将空 BLOB 绑定成 NULL。
+        result = value.empty() ? sqlite3_bind_zeroblob(statement, index, 0)
+                               : sqlite3_bind_blob64(statement, index, value.data(), value.size(),
+                                                     SQLITE_TRANSIENT);
+    } else if constexpr (std::is_same_v<T, std::monostate>) {
+        result = sqlite3_bind_null(statement, index);
+    } else {
+        std::visit([&](const auto& field) { bindField(statement, index, field); }, value);
+        return;
+    }
+    check(sqlite3_db_handle(statement), result, SQLITE_OK, "Cannot bind project database field");
+}
+
+template<typename... Fields>
+void writeRow(const Statement& query, const Fields&... fields) {
+    auto* statement = query.get();
+    int index = 0;
+    (bindField(statement, ++index, fields), ...);
     auto* database = sqlite3_db_handle(statement);
     check(database, sqlite3_step(statement), SQLITE_DONE, "Cannot write project database row");
     check(database, sqlite3_reset(statement), SQLITE_OK, "Cannot reset project database statement");
 }
 
-int ensureSchema(sqlite3* database, bool allowCreate) {
-    const auto id = readInteger(database, "PRAGMA application_id");
-    const auto version = readInteger(database, "PRAGMA user_version");
-    if (id == applicationId && version >= 1 && version <= schemaVersion) {
-        // 旧工程只在保存时升级，保留本版本不再使用的历史数据表。
-        if (!allowCreate || version == schemaVersion) {
-            return version;
-        }
-    } else if (allowCreate && id == 0 && version == 0 &&
-               readInteger(database, "SELECT EXISTS(SELECT 1 FROM sqlite_master)") == 0) {
-        execute(database, "CREATE TABLE project (id INTEGER PRIMARY KEY CHECK(id = 1), name TEXT NOT NULL);");
-    } else {
-        throw std::runtime_error("Invalid or unsupported VICore project database");
+void ensureSchema(sqlite3* database, bool allowCreate) {
+    const auto id = scalar(database, "PRAGMA application_id");
+    const auto version = scalar(database, "PRAGMA user_version");
+    if (id == applicationId && version == schemaVersion) {
+        return;
     }
-
-    if (version < 2) {
-        execute(database,
-            "CREATE TABLE tasks (position INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE,"
-            "                    selected INTEGER NOT NULL CHECK(selected IN (0, 1)));");
+    if (!allowCreate || id != 0 || version != 0 ||
+        scalar(database, "SELECT EXISTS(SELECT 1 FROM sqlite_master)") != 0) {
+        throw std::runtime_error("Expected a VIPR v4 project database");
     }
+    execute(database, createSchema);
     const auto marker = "PRAGMA application_id = " + std::to_string(applicationId) +
                         "; PRAGMA user_version = " + std::to_string(schemaVersion);
     execute(database, marker.c_str());
-    return schemaVersion;
 }
 
-VIProject readDatabase(const std::filesystem::path& path) {
-    const auto database = openDatabase(path, SQLITE_OPEN_READONLY);
-    execute(database.get(), "BEGIN");
-    const auto version = ensureSchema(database.get(), false);
+void checkForeignKeys(sqlite3* database) {
+    auto violations = prepare(database, "PRAGMA foreign_key_check");
+    if (nextRow(violations.get())) {
+        throw std::runtime_error("Invalid foreign key in " + readText(violations.get(), 0));
+    }
+}
 
-    VIProject project;
-    {
-        auto record = prepare(database.get(), "SELECT id, name FROM project");
-        if (!nextRow(record.get()) || sqlite3_column_int(record.get(), 0) != 1) {
-            throw std::runtime_error("Missing project record");
-        }
-        project.name = readText(record.get(), 1);
-        validateProjectName(project.name);
-        if (nextRow(record.get())) {
-            throw std::runtime_error("Multiple project records");
-        }
+std::uint64_t parseVariableId(const std::string& text) {
+    std::uint64_t id = 0;
+    const auto* end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, id);
+    if (result.ec != std::errc{} || result.ptr != end || id == 0 || text.front() == '0') {
+        throw std::runtime_error("Expected a canonical positive uint64 ID");
+    }
+    return id;
+}
+
+// 在转为 VITypeId 前检查完整的 SQLite 整数，避免窄化后误认成支持的类型。
+VITypeCategory categoryFor(std::int64_t type) {
+    if (type >= 0 && type <= 13) {
+        return VITypeCategory::Basic;
+    }
+    if (type >= 100 && type <= 102) {
+        return VITypeCategory::Complex;
+    }
+    throw std::runtime_error("Unsupported variable type_id " + std::to_string(type));
+}
+
+bool matchesStorage(const VIStoredVariable& variable) {
+    const auto& value = variable.value;
+    const auto* blob = std::get_if<VIBytes>(&value);
+    switch (variable.type) {
+    case VITypeId::Unknown: return std::holds_alternative<std::monostate>(value);
+    case VITypeId::UInt64: return std::holds_alternative<std::string>(value);
+    case VITypeId::Float:
+    case VITypeId::Double:
+        return std::holds_alternative<double>(value) ||
+               (blob && blob->size() == (variable.type == VITypeId::Float ? 4u : 8u));
+    case VITypeId::String: return blob || std::holds_alternative<std::string>(value);
+    case VITypeId::Array:
+    case VITypeId::Struct:
+    case VITypeId::Enum: return blob != nullptr;
+    default: return std::holds_alternative<std::int64_t>(value);
+    }
+}
+
+std::string variableContext(const std::string& taskId, const std::string& id) {
+    const std::string owner = taskId.empty() ? "Project" : "Task '" + taskId + "'";
+    return owner + " variable '" + id + "': ";
+}
+
+void validateSnapshot(const VIProjectSnapshot& snapshot) {
+    const auto& project = snapshot.project;
+    validateProjectName(project.name);
+    if (project.metadata.count("") || project.metadata.count("name")) {
+        throw std::invalid_argument("Empty or reserved project metadata key");
     }
 
-    if (version >= 2) {
-        auto tasks = prepare(database.get(), "SELECT id, selected FROM tasks ORDER BY position");
-        std::unordered_set<std::string> taskIds;
-        while (nextRow(tasks.get())) {
-            auto id = readText(tasks.get(), 0);
-            const auto selected = sqlite3_column_int64(tasks.get(), 1);
-            if (id.empty() || !taskIds.insert(id).second ||
-                sqlite3_column_type(tasks.get(), 1) != SQLITE_INTEGER ||
-                (selected != 0 && selected != 1)) {
-                throw std::runtime_error("Invalid task record in project database");
+    std::unordered_set<std::string_view> taskIds;
+    for (const auto& task : project.tasks) {
+        if (task.id.empty() || !taskIds.insert(task.id).second) {
+            throw std::runtime_error("Empty or duplicate task ID '" + task.id + "'");
+        }
+        std::unordered_set<std::string_view> nodeIds;
+        for (const auto& node : task.nodes) {
+            if (node.id.empty() || !nodeIds.insert(node.id).second || node.typeKey.empty()) {
+                throw std::runtime_error("Task '" + task.id + "', node '" + node.id +
+                                         "': empty or duplicate ID or missing type_key");
             }
-            project.tasks.push_back({std::move(id), selected == 1});
         }
     }
-    execute(database.get(), "COMMIT");
-    return project;
+
+    struct Scope {
+        std::unordered_set<std::uint64_t> ids;
+        std::unordered_set<std::string_view> names;
+    };
+    std::unordered_map<std::string_view, Scope> scopes;
+    for (const auto& variable : snapshot.variables) {
+        try {
+            if (!variable.taskId.empty() && !taskIds.count(variable.taskId)) {
+                throw std::runtime_error("Owner task does not exist");
+            }
+            auto& scope = scopes[variable.taskId];
+            if (!variable.id || !scope.ids.insert(variable.id).second ||
+                variable.name.empty() || !scope.names.insert(variable.name).second) {
+                throw std::runtime_error("Invalid or duplicate ID or name");
+            }
+            categoryFor(static_cast<int>(variable.type));
+            if (!matchesStorage(variable)) {
+                throw std::runtime_error("SQLite value does not match type_id");
+            }
+        } catch (const std::runtime_error& error) {
+            throw std::runtime_error(variableContext(variable.taskId, std::to_string(variable.id)) +
+                                     error.what());
+        }
+    }
+}
+
+void readMetadata(sqlite3* database, VIProject& project) {
+    const auto query = prepare(database, "SELECT key, value FROM project");
+    auto* row = query.get();
+    while (nextRow(row)) {
+        auto key = readText(row, 0);
+        if (key == "name") {
+            if (!project.name.empty()) {
+                throw std::runtime_error("Duplicate project name");
+            }
+            project.name = readText(row, 1);
+            validateProjectName(project.name);
+        } else {
+            VIProjectInfo value;
+            if (sqlite3_column_type(row, 1) == SQLITE_BLOB) {
+                value = readBlob(row, 1);
+            } else {
+                value = readText(row, 1);
+            }
+            if (!project.metadata.emplace(key, std::move(value)).second) {
+                throw std::runtime_error("Duplicate project key '" + key + "'");
+            }
+        }
+    }
+}
+
+void readTasks(sqlite3* database, VIProject& project) {
+    const auto query = prepare(database, "SELECT id, position, selected FROM tasks ORDER BY position");
+    auto* row = query.get();
+    std::int64_t previous = 0;
+    while (nextRow(row)) {
+        auto id = readText(row, 0);
+        const auto position = readInteger(row, 1);
+        if (position <= previous) {
+            throw std::runtime_error("Invalid or duplicate position for task '" + id + "'");
+        }
+        previous = position;
+        project.tasks.push_back({std::move(id), readFlag(row, 2), {}});
+    }
+}
+
+void readVariables(sqlite3* database, VIProjectSnapshot& snapshot) {
+    const auto query = prepare(database,
+        "SELECT is_project, is_task, task_id, id, name, category, type_id, is_temporary, value "
+        "FROM variables ORDER BY task_id, length(id), id");
+    auto* row = query.get();
+    while (nextRow(row)) {
+        const auto ownerType = sqlite3_column_type(row, 2);
+        const bool nullOwner = ownerType == SQLITE_NULL;
+        const auto taskId = ownerType == SQLITE_TEXT ? readText(row, 2) : std::string{};
+        std::string id;
+        try {
+            id = readText(row, 3);
+            if (readFlag(row, 0) != nullOwner || readFlag(row, 1) == nullOwner ||
+                (!nullOwner && (ownerType != SQLITE_TEXT || taskId.empty()))) {
+                throw std::runtime_error("Invalid variable ownership");
+            }
+            const auto type = readInteger(row, 6);
+            if (readInteger(row, 5) != static_cast<int>(categoryFor(type))) {
+                throw std::runtime_error("Invalid category for type_id");
+            }
+            snapshot.variables.push_back({taskId, parseVariableId(id), readText(row, 4),
+                                          static_cast<VITypeId>(type), readFlag(row, 7),
+                                          readValue(row, 8)});
+        } catch (const std::runtime_error& error) {
+            const auto owner = !nullOwner && taskId.empty() ? "<invalid>" : taskId;
+            throw std::runtime_error(variableContext(owner, id) + error.what());
+        }
+    }
+}
+
+void readNodes(sqlite3* database, VIProject& project) {
+    std::unordered_map<std::string_view, VIProjectTask*> tasks;
+    for (auto& task : project.tasks) {
+        tasks.emplace(task.id, &task);
+    }
+    const auto query = prepare(database,
+        "SELECT task_id, id, position, name, type_key FROM task_nodes "
+        "ORDER BY task_id COLLATE BINARY, position");
+    auto* row = query.get();
+    VIProjectTask* previousTask = nullptr;
+    std::int64_t previous = 0;
+    while (nextRow(row)) {
+        const auto taskId = readText(row, 0);
+        auto id = readText(row, 1);
+        const auto owner = tasks.find(taskId);
+        if (owner == tasks.end()) {
+            throw std::runtime_error("Node '" + id + "' references missing task '" + taskId + "'");
+        }
+        auto* task = owner->second;
+        const auto position = readInteger(row, 2);
+        if (position <= 0 || (task == previousTask && position <= previous)) {
+            throw std::runtime_error("Invalid position for task '" + taskId + "', node '" + id + "'");
+        }
+        previousTask = task;
+        previous = position;
+        task->nodes.push_back({std::move(id), readText(row, 3), readText(row, 4)});
+    }
+}
+
+void writeMetadata(sqlite3* database, const VIProject& project, bool replaceMetadata,
+                   const std::set<std::string>& removedKeys) {
+    if (replaceMetadata) {
+        execute(database, "DELETE FROM project");
+    } else if (!removedKeys.empty()) {
+        const auto remove = prepare(database, "DELETE FROM project WHERE key = ?");
+        for (const auto& key : removedKeys) {
+            if (key != "name" && !project.metadata.count(key)) {
+                writeRow(remove, key);
+            }
+        }
+    }
+    const auto upsert = prepare(database,
+        "INSERT INTO project(key, value) VALUES(?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value");
+    writeRow(upsert, std::string("name"), project.name);
+    for (const auto& [key, value] : project.metadata) {
+        writeRow(upsert, key, value);
+    }
+}
+
+void writeContents(sqlite3* database, const VIProjectSnapshot& snapshot) {
+    execute(database, "DELETE FROM variables; DELETE FROM task_nodes; DELETE FROM tasks;");
+    const auto tasks = prepare(database, "INSERT INTO tasks(id, position, selected) VALUES(?, ?, ?)");
+    std::int64_t position = 0;
+    for (const auto& task : snapshot.project.tasks) {
+        writeRow(tasks, task.id, ++position, task.selected);
+    }
+    const auto nodes = prepare(database,
+        "INSERT INTO task_nodes(task_id, id, position, name, type_key) VALUES(?, ?, ?, ?, ?)");
+    for (const auto& task : snapshot.project.tasks) {
+        position = 0;
+        for (const auto& node : task.nodes) {
+            writeRow(nodes, task.id, node.id, ++position, node.name, node.typeKey);
+        }
+    }
+    const auto variables = prepare(database,
+        "INSERT INTO variables(is_project, is_task, task_id, id, name, category, type_id, "
+        "is_temporary, value) VALUES(?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?, ?)");
+    for (const auto& variable : snapshot.variables) {
+        const bool project = variable.taskId.empty();
+        const auto id = std::to_string(variable.id);
+        try {
+            writeRow(variables, project, !project, variable.taskId, id, variable.name,
+                     categoryFor(static_cast<int>(variable.type)), variable.type,
+                     variable.temporary, variable.value);
+        } catch (const std::runtime_error& error) {
+            throw std::runtime_error(variableContext(variable.taskId, id) + error.what());
+        }
+    }
 }
 
 }
@@ -175,31 +515,38 @@ void validateProjectName(std::string_view name) {
     }
 }
 
-VIProject readProject(const std::filesystem::path& path) {
+VIProjectSnapshot readProject(const std::filesystem::path& path) {
     requireProjectExtension(path);
-    return readDatabase(path);
+    const auto database = openDatabase(path, SQLITE_OPEN_READONLY);
+    execute(database.get(), "BEGIN");
+    ensureSchema(database.get(), false);
+    VIProjectSnapshot snapshot;
+    readMetadata(database.get(), snapshot.project);
+    readTasks(database.get(), snapshot.project);
+    readVariables(database.get(), snapshot);
+    readNodes(database.get(), snapshot.project);
+    validateSnapshot(snapshot);
+    checkForeignKeys(database.get());
+    execute(database.get(), "COMMIT");
+    return snapshot;
 }
 
-void writeProject(const std::filesystem::path& path, const VIProject& project) {
+void writeProject(const std::filesystem::path& path, const VIProjectSnapshot& snapshot,
+                  bool replaceMetadata, const std::set<std::string>& removedKeys) {
     requireProjectExtension(path);
+    validateSnapshot(snapshot);
 
     const auto database = openDatabase(path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
     // SQLite 在事务提交后才公开整份数据，关闭连接时会回滚未提交的修改。
     execute(database.get(), "BEGIN IMMEDIATE");
     ensureSchema(database.get(), true);
-    execute(database.get(), "DELETE FROM tasks; DELETE FROM project;");
-
-    auto record = prepare(database.get(), "INSERT INTO project(id, name) VALUES (1, ?)");
-    bindText(record.get(), 1, project.name);
-    insert(record.get());
-
-    auto tasks = prepare(database.get(), "INSERT INTO tasks(id, selected) VALUES (?, ?)");
-    for (const auto& task : project.tasks) {
-        bindText(tasks.get(), 1, task.id);
-        check(database.get(), sqlite3_bind_int(tasks.get(), 2, task.selected), SQLITE_OK,
-              "Cannot bind task selection");
-        insert(tasks.get());
+    writeMetadata(database.get(), snapshot.project, replaceMetadata, removedKeys);
+    writeContents(database.get(), snapshot);
+    const auto name = prepare(database.get(), "SELECT value FROM project WHERE key = 'name'");
+    if (!nextRow(name.get()) || readText(name.get(), 0) != snapshot.project.name || nextRow(name.get())) {
+        throw std::runtime_error("Missing or invalid saved project name");
     }
+    checkForeignKeys(database.get());
     execute(database.get(), "COMMIT");
 }
 }

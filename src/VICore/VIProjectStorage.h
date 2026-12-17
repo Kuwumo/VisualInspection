@@ -1,15 +1,17 @@
 ﻿// 作者：YJ
-// 修改时间：2026-12-14
+// 修改时间：2026-12-17
 
 #pragma once
 
 #include "VIProject.h"
 
 #include <filesystem>
+#include <set>
 #include <string_view>
 
 namespace vi::core::detail {
 void validateProjectName(std::string_view name);
-VIProject readProject(const std::filesystem::path& path);
-void writeProject(const std::filesystem::path& path, const VIProject& project);
+VIProjectSnapshot readProject(const std::filesystem::path& path);
+void writeProject(const std::filesystem::path& path, const VIProjectSnapshot& snapshot,
+                  bool replaceMetadata, const std::set<std::string>& removedKeys);
 }

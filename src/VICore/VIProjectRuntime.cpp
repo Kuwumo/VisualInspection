@@ -3,6 +3,7 @@
 
 #include "VIProjectRuntime.h"
 #include "VIProjectStorage.h"
+#include "VIVariableCodec.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -22,8 +23,10 @@ auto requireTaskRecord(VIProject& project, std::string_view id) {
 
 }
 
-VIProjectRuntime::VIProjectRuntime(VIProject data, bool unsaved)
-    : data_(std::move(data)), dirty_(unsaved),
+VIProjectRuntime::VIProjectRuntime(VIProjectSnapshot snapshot, bool unsaved,
+                                   const VITask::Factories& factories)
+    : data_(std::move(snapshot.project)), dirty_(unsaved),
+      savedVariables_(std::move(snapshot.variables)),
       variables_(VIVariant::Scope::Project, {}, [this](const VIVariant* removing) {
           if (isRunning()) {
               throw std::logic_error("Cannot edit variables in a running project");
@@ -35,13 +38,82 @@ VIProjectRuntime::VIProjectRuntime(VIProject data, bool unsaved)
           }
       }) {
     for (const auto& record : data_.tasks) {
-        attachTask(record.id);
+        tasks_.try_emplace(record.id, record.id).first->second.projectVariables_ = &variables_;
+    }
+    for (const auto& record : savedVariables_) {
+        try {
+            auto& owner = record.taskId.empty() ? variables_ : task(record.taskId).variables();
+            owner.restore(record);
+        } catch (const std::exception& error) {
+            const auto owner = record.taskId.empty() ? "Project" : "Task '" + record.taskId + "'";
+            throw std::runtime_error(owner + " variable '" + std::to_string(record.id) +
+                                     "': " + error.what());
+        }
+    }
+    for (const auto& record : data_.tasks) {
+        attachNodes(record.id, factories);
     }
 }
 
-void VIProjectRuntime::attachTask(const std::string& id) {
-    auto& task = tasks_.try_emplace(id, id).first->second;
-    task.projectVariables_ = &variables_;
+void VIProjectRuntime::attachNodes(const std::string& id, const VITask::Factories& factories) {
+    tasks_.at(id).attachNodes([this, id]() -> VIProjectTask& {
+        return *requireTaskRecord(data_, id);
+    }, dirty_, factories);
+}
+
+std::vector<VIStoredVariable> VIProjectRuntime::collectVariables() const {
+    std::vector<VIStoredVariable> result;
+    variables_.appendSnapshot(result);
+    for (const auto& pair : tasks_) {
+        pair.second.variables().appendSnapshot(result);
+    }
+    return result;
+}
+
+VIProjectSnapshot VIProjectRuntime::snapshot() const {
+    if (isRunning()) {
+        throw std::logic_error("Cannot save a running project");
+    }
+    return {data_, collectVariables()};
+}
+
+void VIProjectRuntime::markSaved(std::vector<VIStoredVariable> variables) noexcept {
+    savedVariables_ = std::move(variables);
+    removedKeys_.clear();
+    dirty_ = false;
+}
+
+bool VIProjectRuntime::hasUnsavedChanges() const noexcept {
+    if (dirty_ || isRunning()) {
+        // 执行期间节点可能正在改写载荷，不读取共享内存。
+        return dirty_;
+    }
+    // 节点可以直接写入变量，不一定经过 setValue。一次只比较一个值。
+    try {
+        std::size_t count = variables_.size();
+        for (const auto& pair : tasks_) {
+            count += pair.second.variables().size();
+        }
+        if (count != savedVariables_.size()) {
+            return true;
+        }
+        for (const auto& saved : savedVariables_) {
+            const auto& owner = saved.taskId.empty() ? variables_ : tasks_.at(saved.taskId).variables();
+            const auto* current = owner.find(saved.id);
+            if (!current || current->name() != saved.name || current->type() != saved.type ||
+                owner.isTemporary(saved.id) != saved.temporary) {
+                return true;
+            }
+            if (saved.temporary ? owner.initialValues_.at(saved.id) != saved.value
+                                : detail::encodeValue(*current) != saved.value) {
+                return true;
+            }
+        }
+        return false;
+    } catch (...) {
+        // 无法编码的值不能视为已保存，显式保存时再报告具体错误。
+        return true;
+    }
 }
 
 bool VIProjectRuntime::isRunning() const noexcept {
@@ -57,15 +129,40 @@ void VIProjectRuntime::rename(std::string name) {
     }
 }
 
+void VIProjectRuntime::setMetadata(std::string key, VIProjectInfo value) {
+    if (key.empty() || key == "name") {
+        throw std::invalid_argument("Expected a nonempty metadata key other than name");
+    }
+    const auto it = data_.metadata.find(key);
+    if (it == data_.metadata.end() || it->second != value) {
+        data_.metadata.insert_or_assign(key, std::move(value));
+        removedKeys_.erase(key);
+        dirty_ = true;
+    }
+}
+
+void VIProjectRuntime::removeMetadata(const std::string& key) {
+    if (key == "name") {
+        throw std::invalid_argument("Cannot remove project name");
+    }
+    if (data_.metadata.count(key)) {
+        removedKeys_.insert(key);
+        data_.metadata.erase(key);
+        dirty_ = true;
+    }
+}
+
 void VIProjectRuntime::createTask(std::string id) {
     auto& records = data_.tasks;
     if (id.empty() || tasks_.count(id)) {
         throw std::invalid_argument("Expected a nonempty, unique task ID");
     }
-    records.push_back({std::move(id)});
+    records.push_back({id});
     try {
-        attachTask(records.back().id);
+        tasks_.try_emplace(id, id).first->second.projectVariables_ = &variables_;
+        attachNodes(id, {});
     } catch (...) {
+        tasks_.erase(id);
         records.pop_back();
         throw;
     }
@@ -79,6 +176,23 @@ void VIProjectRuntime::removeTask(std::string_view id) {
     tasks_.erase(runtime);
     data_.tasks.erase(it);
     dirty_ = true;
+}
+
+void VIProjectRuntime::moveTask(std::string_view id, std::size_t index) {
+    auto& tasks = data_.tasks;
+    auto from = requireTaskRecord(data_, id);
+    if (index >= tasks.size()) {
+        throw std::out_of_range("Task index out of range");
+    }
+    auto to = tasks.begin() + index;
+    if (from != to) {
+        if (from < to) {
+            std::rotate(from, from + 1, to + 1);
+        } else {
+            std::rotate(to, from, from + 1);
+        }
+        dirty_ = true;
+    }
 }
 
 void VIProjectRuntime::setTaskSelected(std::string_view id, bool selected) {
@@ -104,6 +218,10 @@ std::vector<VITask*> VIProjectRuntime::selectedTasks() {
 }
 
 void VIProjectRuntime::run(VITaskRunner& runner, bool loop) {
-    runner.start([this] { return selectedTasks(); }, loop);
+    runner.start([this] {
+        // 启动后不能再读变量载荷，先保留本轮开始前已有的修改。
+        dirty_ = hasUnsavedChanges();
+        return selectedTasks();
+    }, loop);
 }
 }

@@ -1,5 +1,5 @@
 ﻿// 作者：YJ
-// 修改时间：2026-12-14
+// 修改时间：2026-12-17
 
 #pragma once
 
@@ -8,16 +8,25 @@
 #include "VIVariableManager.h"
 
 #include <functional>
+#include <map>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <vector>
 
 namespace vi::core {
+struct VIProjectTask;
+
 // 任务独占节点和默认变量。由一个控制线程配置和启动，可从其他线程停止、等待或查询运行状态。
 class VITask {
 public:
     using CreateNode = VINode* (*)();
     using DestroyNode = void (*)(VINode*);
+    struct Factory {
+        CreateNode create;
+        DestroyNode destroy;
+    };
+    using Factories = std::map<std::string, Factory>;
 
     VITask();
     explicit VITask(std::string id);
@@ -28,9 +37,16 @@ public:
     // args.id 在任务内唯一。节点 DLL 提供配对的创建、销毁入口，销毁函数不得抛异常。
     // 创建时尝试初始化，失败后保留节点并在运行时重试。删除时先释放再销毁。
     // 返回的引用在删除节点或销毁任务前有效。配置、读取节点数据时任务应空闲。
-    const VINode& createNode(VINodeArgs args, CreateNode create, DestroyNode destroy);
+    // 保存工程时 typeKey 必填。ID 和类型键固定，改显示名请调用 renameNode。
+    const VINode& createNode(VINodeArgs args, CreateNode create, DestroyNode destroy,
+                             std::string typeKey = {});
     void removeNode(std::string_view id);
+    void renameNode(std::string_view id, std::string name);
+    // index 为移动后的下标，从 0 开始。缺失工厂的节点也计入顺序和数量。
+    void moveNode(std::string_view id, std::size_t index);
     std::size_t nodeCount() const noexcept;
+    // 按节点顺序返回缺失工厂提示。任务含占位节点时，执行器启动前同步拒绝执行。
+    std::vector<std::string> missingNodeWarnings() const;
     bool isRunning() const noexcept;
 
     std::string_view id() const noexcept { return variables_.origin_.taskId; }
@@ -49,6 +65,8 @@ public:
 private:
     friend class VITaskRunner;
     friend class VIProjectRuntime;
+    // 变量恢复后调用一次。record 每次按 ID 重新查找，dirty 与所属工程同寿命。
+    void attachNodes(std::function<VIProjectTask&()> record, bool& dirty, const Factories& factories);
     void requireIdle() const;
     void validateBinding(const VIVariant* variable) const;
     void unbind(const VIVariant& variable) noexcept;

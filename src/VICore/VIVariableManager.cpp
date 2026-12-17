@@ -2,6 +2,7 @@
 // 修改时间：2026-12-14
 
 #include "VIVariableManager.h"
+#include "VIVariableCodec.h"
 
 #include <stdexcept>
 
@@ -92,22 +93,68 @@ void VIVariableManager::checkName(std::string_view name) const {
     }
 }
 
-VIVariant& VIVariableManager::create(std::string name, VITypeId type, Value initial) {
+std::unique_ptr<VIVariant> VIVariableManager::makeValue(Id id, std::string name,
+                                                       VITypeId type, Value initial) {
+    std::unique_ptr<VIVariant> variable;
+    buildValue(type, initial, [&](auto&& value) {
+        variable = std::make_unique<std::decay_t<decltype(value)>>(std::move(value));
+    });
+    variable->id_ = id;
+    variable->name_ = std::move(name);
+    return variable;
+}
+
+VIVariant& VIVariableManager::create(std::string name, VITypeId type, Value initial, bool temporary) {
     beforeChange();
     checkName(name);
     if (!nextId_) {
         throw std::overflow_error("Variable IDs exhausted");
     }
-    std::unique_ptr<VIVariant> variable;
-    buildValue(type, initial, [&](auto&& value) {
-        variable = std::make_unique<std::decay_t<decltype(value)>>(std::move(value));
-    });
-    variable->id_ = nextId_;
-    variable->name_ = std::move(name);
+    auto variable = makeValue(nextId_, std::move(name), type, std::move(initial));
     variable->origin_ = &origin_;
     auto it = variables_.emplace(nextId_, std::move(variable)).first;
+    if (temporary) {
+        try {
+            initialValues_.emplace(nextId_, detail::encodeValue(*it->second));
+        } catch (...) {
+            variables_.erase(it);
+            throw;
+        }
+    }
     ++nextId_;
     return *it->second;
+}
+
+void VIVariableManager::setInitialValue(Id id, Value initial) {
+    beforeChange();
+    auto& stored = initialValues_.at(id);
+    const auto type = variables_.at(id)->type();
+    stored = detail::encodeValue(*makeValue(id, {}, type, std::move(initial)));
+}
+
+void VIVariableManager::restore(const VIStoredVariable& record) {
+    // 存储层已经校验作用域内名称、ID 唯一；保留删除变量留下的 ID 缺口。
+    auto variable = makeValue(record.id, record.name, record.type,
+                              detail::decodeValue(record.type, record.value));
+    variable->origin_ = &origin_;
+    if (!record.id || !variables_.emplace(record.id, std::move(variable)).second) {
+        throw std::invalid_argument("Invalid or duplicate variable ID");
+    }
+    if (record.temporary) {
+        initialValues_.emplace(record.id, record.value);
+    }
+    if (nextId_ && record.id >= nextId_) {
+        nextId_ = record.id + 1; // UINT64_MAX 的下一个值为 0，表示不能新增。
+    }
+}
+
+void VIVariableManager::appendSnapshot(std::vector<VIStoredVariable>& output) const {
+    for (const auto& [id, variable] : variables_) {
+        const auto initial = initialValues_.find(id);
+        const bool temporary = initial != initialValues_.end();
+        output.push_back({origin_.taskId, id, variable->name(), variable->type(), temporary,
+                          temporary ? initial->second : detail::encodeValue(*variable)});
+    }
 }
 
 const VIVariant* VIVariableManager::find(Id id) const noexcept {
@@ -161,6 +208,7 @@ void VIVariableManager::setValue(Id id, Value input) {
 void VIVariableManager::remove(Id id) {
     auto& variable = *variables_.at(id);
     beforeChange(&variable);
+    initialValues_.erase(id);
     variables_.erase(id);
 }
 }

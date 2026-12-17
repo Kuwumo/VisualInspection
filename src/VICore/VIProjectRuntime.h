@@ -6,20 +6,23 @@
 #include "VIProject.h"
 #include "VITask.h"
 
+#include <set>
 #include <string_view>
-#include <unordered_map>
 
 namespace vi::core {
 // 只负责一个工程的内容与执行，不负责文件路径和工程切换。
 class VIProjectRuntime {
 public:
-    VIProjectRuntime(VIProject data, bool unsaved);
+    VIProjectRuntime(VIProject data, bool unsaved)
+        : VIProjectRuntime({std::move(data), {}}, unsaved, {}) {}
+    VIProjectRuntime(VIProjectSnapshot snapshot, bool unsaved, const VITask::Factories& factories);
 
     const VIProject& data() const noexcept { return data_; }
-    bool hasUnsavedChanges() const noexcept { return dirty_; }
-    void markSaved() noexcept { dirty_ = false; }
+    bool hasUnsavedChanges() const noexcept;
 
     void rename(std::string name);
+    void setMetadata(std::string key, VIProjectInfo value);
+    void removeMetadata(const std::string& key);
 
     // 工程变量由本工程的所有任务共享，不随单个任务删除。
     VIVariableManager& variables() noexcept { return variables_; }
@@ -28,17 +31,25 @@ public:
 
     void createTask(std::string id);
     void removeTask(std::string_view id);
+    void moveTask(std::string_view id, std::size_t index);
     void setTaskSelected(std::string_view id, bool selected);
     VITask& task(std::string_view id);
     void run(VITaskRunner& runner, bool loop);
 
 private:
-    void attachTask(const std::string& id);
+    friend class VIProjectManager;
+    VIProjectSnapshot snapshot() const;
+    void markSaved(std::vector<VIStoredVariable> variables) noexcept;
+    std::vector<VIStoredVariable> collectVariables() const;
+    void attachNodes(const std::string& id, const VITask::Factories& factories);
     std::vector<VITask*> selectedTasks();
 
     VIProject data_;
     bool dirty_;
+    std::set<std::string> removedKeys_;
+    std::vector<VIStoredVariable> savedVariables_;
     VIVariableManager variables_;
-    std::unordered_map<std::string, VITask> tasks_;
+    // 与 SQL 的 task_id 顺序一致，不受任务执行顺序影响。
+    std::map<std::string, VITask> tasks_;
 };
 }
