@@ -14,3 +14,12 @@ set_tests_properties(VITaskTests PROPERTIES TIMEOUT 20)
 add_executable(VIProjectStorageTests VIProjectStorageTests.cpp)
 target_link_libraries(VIProjectStorageTests PRIVATE VICoreInternal)
 add_test(NAME VIProjectStorageTests COMMAND VIProjectStorageTests)
+set_tests_properties(VIProjectStorageTests PROPERTIES TIMEOUT 30)
+
+add_executable(VIVariableCodecTests VIVariableCodecTests.cpp)
+target_link_libraries(VIVariableCodecTests PRIVATE VICoreInternal)
+add_test(NAME VIVariableCodecTests COMMAND VIVariableCodecTests)
+
+add_executable(VINodeStorageTests VINodeStorageTests.cpp)
+target_link_libraries(VINodeStorageTests PRIVATE VICoreInternal)
+add_test(NAME VINodeStorageTests COMMAND VINodeStorageTests)

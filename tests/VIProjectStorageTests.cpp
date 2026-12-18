@@ -11,6 +11,7 @@
 #include <stdexcept>
 
 namespace {
+using namespace vi::core;
 namespace fs = std::filesystem;
 
 void check(bool ok, const char* message) {
@@ -34,47 +35,26 @@ struct TestFile {
     }
 };
 
-void createLegacyProject(const fs::path& path, int version) {
+template<class Action>
+void reject(Action action) {
+    try {
+        action();
+    } catch (const std::exception&) {
+        return;
+    }
+    throw std::runtime_error("Expected failure");
+}
+
+void sql(const fs::path& path, const char* command) {
     sqlite3* handle = nullptr;
     auto result = sqlite3_open(path.u8string().c_str(), &handle);
     std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(handle, sqlite3_close);
-    check(result == SQLITE_OK, "Cannot open legacy project");
-    check(sqlite3_exec(db.get(),
-        "PRAGMA application_id = 0x56495052; PRAGMA user_version = 1;"
-        "CREATE TABLE project(id INTEGER PRIMARY KEY, name TEXT);"
-        "CREATE TABLE nodes(position INTEGER PRIMARY KEY, id TEXT, name TEXT, type TEXT);"
-        "INSERT INTO project VALUES(1, 'Legacy');"
-        "INSERT INTO nodes VALUES(1, 'n', 'Camera', 'source');",
-        nullptr, nullptr, nullptr) == SQLITE_OK, "Cannot create legacy project");
-    if (version == 2) {
-        check(sqlite3_exec(db.get(),
-            "PRAGMA user_version = 2;"
-            "CREATE TABLE tasks(position INTEGER PRIMARY KEY, id TEXT, selected INTEGER);"
-            "INSERT INTO tasks VALUES(1, 'legacy', 0);",
-            nullptr, nullptr, nullptr) == SQLITE_OK, "Cannot create version 2 project");
-    }
-}
-
-void checkSchema(const fs::path& path, int version, bool legacy) {
-    sqlite3* handle = nullptr;
-    auto result = sqlite3_open_v2(path.u8string().c_str(), &handle, SQLITE_OPEN_READONLY, nullptr);
-    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(handle, sqlite3_close);
-    check(result == SQLITE_OK, "Cannot inspect saved project");
-    auto scalar = [&](const char* sql) {
-        sqlite3_stmt* raw = nullptr;
-        auto status = sqlite3_prepare_v2(db.get(), sql, -1, &raw, nullptr);
-        std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> statement(raw, sqlite3_finalize);
-        check(status == SQLITE_OK && sqlite3_step(raw) == SQLITE_ROW, "Cannot inspect schema");
-        return sqlite3_column_int(raw, 0);
+    check(result == SQLITE_OK, "Cannot open test database");
+    // 每条 SELECT 必须返回真，方便直接核对 SQLite 中的实际值及类型。
+    auto verify = [](void*, int count, char** values, char**) {
+        return count != 1 || !values[0] || std::string_view(values[0]) != "1" ? 1 : 0;
     };
-    check(scalar("PRAGMA user_version") == version, "Unexpected schema version");
-    if (legacy) {
-        check(scalar("SELECT count(*) FROM nodes WHERE id='n' AND name='Camera' AND type='source'") == 1,
-              "In-place save must leave legacy data untouched");
-    } else {
-        check(scalar("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='nodes'") == 0,
-              "New files must not contain a nodes table");
-    }
+    check(sqlite3_exec(db.get(), command, verify, nullptr, nullptr) == SQLITE_OK, command);
 }
 
 void multipleFiles() {
@@ -113,41 +93,63 @@ void multipleFiles() {
     check(manager.currentProject()->tasks.at(0).id == "unsaved", "Save targeted current file");
 }
 
-void roundTrip(int legacyVersion) {
+void metadata() {
+    TestFile source, target;
+    VIProjectManager manager;
+    manager.createProject("Destination");
+    manager.requireProject().setMetadata("target-only", std::string("remove"));
+    manager.saveProject(target.path);
+    manager.closeProject();
+    manager.createProject("Source");
+    auto& project = manager.requireProject();
+    project.setMetadata("author", std::string("Ada"));
+    project.setMetadata("empty", VIBytes{});
+    reject([&] { project.removeMetadata("name"); });
+    manager.saveProject(source.path);
+    sql(source.path,
+        "SELECT user_version=4 FROM pragma_user_version;"
+        "SELECT application_id=0x56495052 FROM pragma_application_id;"
+        "SELECT count(*)=4 FROM sqlite_master WHERE type='table' AND "
+        "name IN ('project','tasks','task_nodes','variables');"
+        "INSERT INTO project VALUES('unknown',X'00FF');");
+    project.rename("Updated");
+    manager.saveProject();
+    manager.closeProject();
+    manager.openProject(source.path);
+    const auto& info = manager.currentProject()->metadata;
+    check(manager.currentProject()->name == "Updated" &&
+          std::get<std::string>(info.at("author")) == "Ada" &&
+          std::get<VIBytes>(info.at("empty")).empty() &&
+          std::get<VIBytes>(info.at("unknown")) == VIBytes{0,255}, "Preserve metadata types");
+    manager.requireProject().removeMetadata("author");
+    check(manager.hasUnsavedChanges(), "Metadata delete must mark dirty");
+    manager.saveProject();
+    sql(source.path, "SELECT count(*)=0 FROM project WHERE key='author';");
+    manager.saveProject(target.path);
+    sql(target.path,
+        "SELECT count(*)=0 FROM project WHERE key='target-only';"
+        "SELECT count(*)=1 FROM project WHERE key='unknown' AND value=X'00FF';");
+}
+
+void roundTrip() {
     TestFile file;
-    vi::core::VIProjectManager manager;
-    if (legacyVersion) {
-        createLegacyProject(file.path, legacyVersion);
-        manager.openProject(file.path);
-        checkSchema(file.path, legacyVersion, true);
-        if (legacyVersion == 2) {
-            const auto& tasks = manager.currentProject()->tasks;
-            check(tasks.size() == 1 && tasks[0].id == "legacy" && !tasks[0].selected,
-                  "Load existing version 2 tasks without converting legacy records");
-            manager.saveProject();
-            manager.closeProject();
-            manager.openProject(file.path);
-            check(!manager.currentProject()->tasks.at(0).selected, "Retain version 2 selection");
-            manager.requireProject().removeTask("legacy");
-        }
-        check(manager.currentProject()->tasks.empty(), "Unexpected extra task");
-    } else {
-        manager.createProject("New");
-    }
-    manager.requireProject().createTask("z");
-    manager.requireProject().createTask("a");
-    manager.requireProject().setTaskSelected("a", false);
+    VIProjectManager manager;
+    manager.createProject("New");
+    auto& project = manager.requireProject();
+    project.createTask("a");
+    project.createTask("z");
+    project.moveTask("z", 0);
+    project.setTaskSelected("a", false);
+    project.task("z").variables().create("local", VITypeId::Bool);
     manager.saveProject(file.path);
-    checkSchema(file.path, 3, legacyVersion != 0);
     manager.closeProject();
     manager.openProject(file.path);
     const auto& tasks = manager.currentProject()->tasks;
     check(tasks.size() == 2 && tasks[0].id == "z" && tasks[0].selected &&
           tasks[1].id == "a" && !tasks[1].selected, "Order and selection after reopen");
     auto& restored = manager.requireProject().task("z");
-    check(restored.nodeCount() == 0, "Runtime nodes are not persisted");
-    auto& local = restored.variables().create("local", vi::core::VITypeId::Bool);
-    check(local.isTaskVariable() && local.taskId() == "z", "Task ownership after reopen");
+    auto* local = restored.variables().find("local");
+    check(local && local->isTaskVariable() && local->taskId() == "z", "Task ownership after reopen");
     manager.requireProject().setTaskSelected("z", true);
     check(!manager.hasUnsavedChanges(), "Same selection must preserve clean state");
     manager.requireProject().setTaskSelected("a", true);
@@ -159,14 +161,173 @@ void roundTrip(int legacyVersion) {
     const auto& remaining = manager.currentProject()->tasks;
     check(remaining.size() == 1 && remaining[0].id == "a" && remaining[0].selected,
           "Persist selection and removal");
+    sql(file.path, "SELECT count(*)=0 FROM variables;");
+}
+
+void variables() {
+    TestFile file;
+    VIProjectManager manager;
+    manager.createProject("Variables");
+    auto& project = manager.requireProject();
+    project.createTask("a");
+    auto& shared = project.variables();
+    auto& local = project.task("a").variables();
+    shared.create("same", VITypeId::UInt64, UINT64_MAX);
+    local.create("same", VITypeId::Bool, true, true);
+    reject([&] { local.create("same", VITypeId::Int8); });
+    shared.create("gap", VITypeId::Unknown);
+    shared.create("text", VITypeId::String, std::string("a\0b", 3));
+    shared.remove(2);
+    shared.create("empty", VITypeId::Struct);
+    shared.create("enum", VITypeId::Enum, VIVariableManager::EnumOptions{{"A","B"},{7,7},1});
+    VIArrayVariant::Elements children;
+    children.push_back(std::make_unique<VIStringVariant>(9, "child", "initial"));
+    shared.create("array", VITypeId::Array, std::move(children), true);
+    shared.create("real", VITypeId::Double, 1.0);
+    shared.create("unknown", VITypeId::Unknown);
+    manager.saveProject(file.path);
+    local.setValue(1, false);
+    static_cast<VIArrayVariant&>(*shared.find("array")).takeAt(0);
+    check(!manager.hasUnsavedChanges(), "Temporary writes must not mark dirty");
+    manager.saveProject();
+    sql(file.path,
+        "SELECT count(*)=1 FROM variables WHERE is_project=1 AND is_task=0 AND task_id IS NULL "
+        "AND id='1' AND typeof(value)='text' AND value='18446744073709551615';"
+        "SELECT count(*)=1 FROM variables WHERE is_project=0 AND is_task=1 AND task_id='a' "
+        "AND is_temporary=1 AND id='1' AND value=1;"
+        "SELECT count(*)=1 FROM variables WHERE name='real' AND typeof(value)='real';"
+        "SELECT count(*)=1 FROM variables WHERE name='unknown' AND value IS NULL;");
+    reject([&] { sql(file.path, "UPDATE variables SET is_project=1 WHERE task_id='a';"); });
+    reject([&] { sql(file.path, "UPDATE variables SET is_task=0 WHERE task_id='a';"); });
+    manager.closeProject();
+    manager.openProject(file.path);
+    auto& vars = manager.requireProject().variables();
+    auto& taskVars = manager.requireProject().task("a").variables();
+    check(!manager.hasUnsavedChanges() && !vars.find(2) && vars.find("text")->id() == 3 &&
+          static_cast<VIStringVariant&>(*vars.find(3)).value() == std::string_view("a\0b", 3) &&
+          static_cast<VIEnumVariant&>(*vars.find("enum")).selectedIndex() == 1 &&
+          static_cast<VIArrayVariant&>(*vars.find("array")).at(0).id() == 9 &&
+          taskVars.isTemporary(1) && static_cast<VIBasicVariant<bool>&>(*taskVars.find(1)).value,
+          "Restore variable data, temporary defaults and IDs");
+    taskVars.setInitialValue(1, false);
+    check(manager.hasUnsavedChanges(), "Editing temporary default must mark dirty");
+    check(vars.create("next", VITypeId::Int32).id() == 9, "Resume after largest ID");
+    manager.saveProject();
+    manager.closeProject();
+    sql(file.path, "UPDATE variables SET id='18446744073709551615' WHERE name='next';");
+    manager.openProject(file.path);
+    auto& reopened = manager.requireProject();
+    check(!static_cast<VIBasicVariant<bool>&>(*reopened.task("a").variables().find(1)).value,
+          "Restore edited initial value");
+    reject([&] { reopened.variables().create("overflow", VITypeId::Bool); });
+    sql(file.path, "PRAGMA foreign_keys=ON;"
+                   "INSERT INTO task_nodes(task_id,id,position,type_key) VALUES('a','n',1,'test');"
+                   "DELETE FROM tasks WHERE id='a';"
+                   "SELECT count(*)=0 FROM task_nodes;"
+                   "SELECT count(*)=0 FROM variables WHERE is_task=1;"
+                   "SELECT count(*)=8 FROM variables WHERE is_project=1;");
+}
+
+void invalidFilesAndRollback() {
+    TestFile source, other;
+    VIProjectManager manager;
+    manager.createProject("Original");
+    auto& project = manager.requireProject();
+    project.createTask("first");
+    project.variables().create("limit", VITypeId::Int8);
+    // 建表后写入非法文本引发回滚，修正后可向同一空库重试。
+    project.setMetadata("author", std::string("\xff"));
+    reject([&] { manager.saveProject(source.path); });
+    check(manager.currentPath().empty() && manager.hasUnsavedChanges(), "Failed first save");
+    sql(source.path, "SELECT count(*)=0 FROM sqlite_master; SELECT user_version=0 FROM pragma_user_version;");
+    project.setMetadata("author", std::string("Ada"));
+    manager.saveProject(source.path);
+    check(manager.currentPath() == source.path && !manager.hasUnsavedChanges(), "Retry first save");
+    project.rename("Changed");
+    const auto current = manager.currentProjectId();
+    sql(other.path, "PRAGMA application_id=0x56495052; PRAGMA user_version=3;");
+    reject([&] { manager.openProject(other.path); });
+    reject([&] { manager.saveProject(other.path); });
+    sql(other.path, "SELECT user_version=3 FROM pragma_user_version;");
+    check(manager.currentPath() == source.path && manager.hasUnsavedChanges(), "Save As failure");
+    sql(source.path, "CREATE TRIGGER fail BEFORE INSERT ON variables BEGIN "
+                     "SELECT RAISE(ABORT, 'test rollback'); END;");
+    reject([&] { manager.saveProject(); });
+    check(manager.hasUnsavedChanges(), "Preserve dirty flag on rollback");
+    sql(source.path,
+        "SELECT count(*)=1 FROM project WHERE key='name' AND value='Original';"
+        "SELECT count(*)=1 FROM tasks; SELECT count(*)=1 FROM variables; DROP TRIGGER fail;");
+    manager.saveProject();
+    manager.createProject("Other");
+    manager.switchProject(current);
+    manager.closeProject();
+    const auto active = manager.currentProjectId();
+    sql(source.path, "UPDATE project SET value=CAST(X'FF' AS TEXT) WHERE key='author';");
+    reject([&] { manager.openProject(source.path); });
+    sql(source.path, "DELETE FROM project WHERE key='author';");
+    sql(source.path, "UPDATE variables SET value=128;");
+    reject([&] { manager.openProject(source.path); });
+    sql(source.path, "UPDATE variables SET category=2,type_id=100,value=X'00';");
+    reject([&] { manager.openProject(source.path); });
+    sql(source.path, "UPDATE variables SET category=1,type_id=1,value=1;"
+                     "DELETE FROM project WHERE key='name';");
+    reject([&] { manager.openProject(source.path); });
+    check(manager.currentProjectId() == active && manager.projectIds().size() == 1,
+          "Bad data must not switch the active project");
+}
+
+struct Writer : VINode {
+    void initialize() override {}
+    void preProcess() override {}
+    void run() override {
+        auto& manager = *static_cast<VIProjectManager*>(getNodeArg()->userContext);
+        reject([&] { manager.saveProject(); });
+        auto& value = static_cast<VIBasicVariant<std::int32_t>&>(*getOutput(0)).value;
+        check(manager.hasUnsavedChanges() == (value == 1), "Keep pre-run variable dirty state");
+        value = 42;
+    }
+    void stop() override {}
+    void postProcess() override {}
+    void release() override {}
+};
+
+void runtimeWrites() {
+    TestFile file;
+    VIProjectManager manager;
+    manager.createProject("Inspection");
+    auto& project = manager.requireProject();
+    project.createTask("inspect");
+    auto& task = project.task("inspect");
+    VINodeArgs args;
+    args.id = "writer";
+    args.userContext = &manager;
+    task.createNode(args, []() -> VINode* { return new Writer; },
+                    [](VINode* node) { delete node; }, "test.writer");
+    task.bindOutput("writer", 0, &project.variables().create("count", VITypeId::Int32));
+    manager.saveProject(file.path);
+    VITaskRunner runner;
+    project.run(runner, false);
+    check(manager.hasUnsavedChanges(), "Detect direct node writes");
+    manager.saveProject();
+    project.variables().setValue(1, std::int32_t{1});
+    check(manager.hasUnsavedChanges(), "Detect edit before run");
+    project.run(runner, false);
+    manager.saveProject();
+    manager.closeProject();
+    manager.openProject(file.path);
+    auto* restored = manager.requireProject().variables().find("count");
+    check(restored && static_cast<VIBasicVariant<std::int32_t>&>(*restored).value == 42 &&
+          !manager.hasUnsavedChanges(), "Restore saved runtime value");
 }
 }
 
 int main() {
     try {
-        roundTrip(0);
-        roundTrip(1);
-        roundTrip(2);
+        metadata();
+        roundTrip();
+        variables();
+        invalidFilesAndRollback();
+        runtimeWrites();
         multipleFiles();
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

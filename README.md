@@ -72,7 +72,11 @@ const char* version = vi::core::VICore::version();
 
 变量改名和赋值保留目标变量的归属。默认槽位、独立副本和数组子元素没有工程或任务归属。绑定时还会核对所属变量表，即使两个工程内的任务 ID 和变量 ID 相同，也不能跨工程绑定。
 
-`VIProjectRuntime::variables()` 管理工程共享变量，`VITask::variables()` 管理任务私有变量。每个作用域内名称非空且唯一，ID 从 1 开始递增。可以用 `find(id)` 或 `find(name)` 查询，找不到时返回 `nullptr`。`list()` 按创建顺序返回只读指针。变量和绑定只在运行时生效，不写入 `.vipro`。
+`VIProjectRuntime::variables()` 管理工程共享变量，`VITask::variables()` 管理任务私有变量。每个作用域内名称非空且唯一，ID 从 1 开始递增。可以用 `find(id)` 或 `find(name)` 查询，找不到时返回 `nullptr`。`list()` 按创建顺序返回只读指针。
+
+[`.vipro` 工程文件](docs/VIProjectStorage.md) 保存工程基础信息、任务、节点定义和变量，不保存节点参数和输入输出绑定。创建可保存节点时，在 `createNode()` 的最后一个参数传入稳定的类型键；打开工程前通过 `VIProjectManager::registerNodeType()` 注册对应的创建和销毁函数。缺少工厂时可通过 `missingNodeWarnings()` 查询，节点定义仍可保存。
+
+普通变量保存当前值。`create()` 第四个参数传 `true` 可创建临时变量：`setValue()` 修改运行值，`setInitialValue()` 修改下次打开工程时使用的初值。保存时工程必须空闲。
 
 ```cpp
 // 在 VICore 内部使用，project 是当前 VIProjectRuntime，任务与节点已创建。
