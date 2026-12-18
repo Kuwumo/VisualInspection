@@ -23,6 +23,16 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
 # 主程序从 src/main.cpp 构建，各模块通过各自的 CMake 目标接入。
 add_executable(VisualInspection src/main.cpp)
 target_compile_features(VisualInspection PRIVATE cxx_std_17)
+target_compile_options(VisualInspection PRIVATE "$<$<CXX_COMPILER_ID:MSVC>:/utf-8>")
+if(VISUALINSPECTION_BUILD_VICORE)
+    target_compile_definitions(VisualInspection PRIVATE VISUALINSPECTION_BUILD_VICORE=1)
+endif()
+if(VISUALINSPECTION_BUILD_VILOG)
+    target_compile_definitions(VisualInspection PRIVATE VISUALINSPECTION_BUILD_VILOG=1)
+endif()
+if(WIN32)
+    target_link_libraries(VisualInspection PRIVATE ws2_32)
+endif()
 
 if(VISUALINSPECTION_BUILD_VIBASE OR VISUALINSPECTION_BUILD_VICORE)
     add_subdirectory(src/VIBase)
@@ -40,15 +50,30 @@ if(VISUALINSPECTION_BUILD_VICORE)
     add_subdirectory(deps/sqlite3)
     add_subdirectory(src/VICore)
     target_link_libraries(VisualInspection PRIVATE VICore)
-    if(BUILD_TESTING)
-        add_subdirectory(tests)
-    endif()
 endif()
 
 if(VISUALINSPECTION_BUILD_VILOG)
     # VILog 子目录管理日志实现、spdlog 链接及 Windows DLL 复制。
     add_subdirectory(src/VILog)
     target_link_libraries(VisualInspection PRIVATE VILog)
+    if(TARGET VICore)
+        target_link_libraries(VICore PRIVATE VILog)
+        target_compile_definitions(VICore PRIVATE VISUALINSPECTION_HAS_VILOG=1)
+    endif()
+endif()
+
+if(VISUALINSPECTION_BUILD_VICORE)
+    add_subdirectory(src/VIProtocol)
+    target_link_libraries(VisualInspection PRIVATE VIProtocol)
+    add_custom_command(TARGET VisualInspection POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:VisualInspection>"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/VILog/vilog.conf"
+                "$<TARGET_FILE_DIR:VisualInspection>/vilog.conf"
+        VERBATIM)
+    if(BUILD_TESTING)
+        add_subdirectory(tests)
+    endif()
 endif()
 
 # 构建主程序时同步准备许可证文件。打开源码打包选项后，脚本还会归档 spdlog 源码。

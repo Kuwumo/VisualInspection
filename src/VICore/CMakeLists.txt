@@ -23,8 +23,10 @@ set_target_properties(VICoreInternal PROPERTIES
     VISIBILITY_INLINES_HIDDEN YES
 )
 
-add_library(VICore SHARED VICore.cpp VICore.h)
+add_library(VICore SHARED VICore.cpp VICore.h VICoreTypes.h)
+target_compile_options(VICore PRIVATE "$<$<CXX_COMPILER_ID:MSVC>:/utf-8>")
 target_link_libraries(VICore PRIVATE VICoreInternal)
+target_link_libraries(VICore PUBLIC VIBase::VIBase)
 
 # 对使用公开头文件的目标传递 C++17 要求。版本宏仅用于编译 VICore。
 target_compile_features(VICore PUBLIC cxx_std_17)

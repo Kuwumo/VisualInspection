@@ -199,9 +199,62 @@ Settings parseConfig(const std::string& text, const std::filesystem::path& confi
                                         ": " + error.what());
         }
     }
-    // 相对日志路径始终以配置文件目录为基准。
+    // 相对日志路径始终以配置文件目录为基准，并且必须落在 logs/ 内。
     settings.file = (configDirectory / settings.file).lexically_normal();
+    std::filesystem::create_directories(configDirectory / "logs");
+    const auto root = std::filesystem::weakly_canonical(configDirectory / "logs");
+    const auto resolved = std::filesystem::exists(settings.file)
+        ? std::filesystem::weakly_canonical(settings.file)
+        : std::filesystem::weakly_canonical(settings.file.parent_path()) / settings.file.filename();
+    const auto rootText = root.generic_string();
+    const auto pathText = resolved.generic_string();
+    if (settings.file.extension() != ".log" ||
+        (pathText != rootText && pathText.rfind(rootText + "/", 0) != 0)) {
+        throw std::invalid_argument("invalid log file path");
+    }
+    settings.file = resolved;
     return settings;
+}
+
+const char* levelName(spdlog::level::level_enum level) {
+    for (std::size_t index = 0; index < spdlogLevels.size(); ++index) {
+        if (spdlogLevels[index] == level) {
+            return levelNames[index].data();
+        }
+    }
+    return "info";
+}
+
+const char* rollName(DirectoryRoll roll) {
+    switch (roll) {
+    case DirectoryRoll::day: return "day";
+    case DirectoryRoll::hour: return "hour";
+    default: return "off";
+    }
+}
+
+VILogSettings toPublic(const Settings& settings, const std::filesystem::path& directory) {
+    VILogSettings result;
+    result.level = levelName(settings.level);
+    result.console = settings.console;
+    auto relative = std::filesystem::relative(settings.file, directory);
+    result.file = relative.generic_string();
+    result.directoryRoll = rollName(settings.directoryRoll);
+    result.maxBytes = std::to_string(settings.maxBytes);
+    result.maxFiles = settings.maxFiles;
+    return result;
+}
+
+std::string formatConfig(const Settings& settings, const std::filesystem::path& directory) {
+    const auto published = toPublic(settings, directory);
+    std::ostringstream output;
+    output << "level=" << published.level << '\n'
+           << "console=" << (published.console ? "true" : "false") << '\n'
+           << "file=" << published.file << '\n'
+           << "directory_roll=" << published.directoryRoll << '\n'
+           << "max_bytes=" << published.maxBytes << '\n'
+           << "max_files=" << published.maxFiles << '\n';
+    return output.str();
 }
 
 using RotatingFileSink = spdlog::sinks::rotating_file_sink_mt;
@@ -315,7 +368,9 @@ struct VILogger::Impl {
         // 单个日志工作线程按入队顺序处理消息。日志实例就绪后才启动配置监视。
         pool = std::make_shared<spdlog::details::thread_pool>(queueCapacity, 1);
         logger = makeLogger(makeSinks(settings), pool, settings.level);
-        watcher = std::thread(&Impl::watchConfig, this, std::move(contents));
+        current = settings;
+        applied = contents;
+        watcher = std::thread(&Impl::watchConfig, this);
     }
 
     ~Impl() {
@@ -345,7 +400,7 @@ struct VILogger::Impl {
         logger = makeLogger(makeSinks(settings), pool, settings.level);
     }
 
-    void watchConfig(std::string applied) {
+    void watchConfig() {
         std::string previousError;
         for (;;) {
             {
@@ -357,12 +412,7 @@ struct VILogger::Impl {
             }
 
             try {
-                auto contents = readConfig(configFile);
-                if (contents != applied) {
-                    apply(parseConfig(contents, configFile.parent_path()));
-                    // 只在应用成功后更新基准，后续轮询可以重试失败的配置。
-                    applied = std::move(contents);
-                }
+                reloadFromDisk();
                 previousError.clear();
             } catch (const std::exception& error) {
                 // 相同错误连续出现时只提示一次，避免每秒重复输出。
@@ -374,10 +424,108 @@ struct VILogger::Impl {
         }
     }
 
+    VILogSettings snapshot() const {
+        const std::lock_guard lock(configMutex);
+        return toPublic(current, configFile.parent_path());
+    }
+
+    VILogSettings reloadFromDisk() {
+        auto contents = readConfig(configFile);
+        const auto next = parseConfig(contents, configFile.parent_path());
+        const std::lock_guard lock(configMutex);
+        const auto latest = readConfig(configFile);
+        if (latest != contents) {
+            return toPublic(current, configFile.parent_path());
+        }
+        if (contents != applied) {
+            apply(next);
+            current = next;
+            applied = std::move(contents);
+        }
+        return toPublic(current, configFile.parent_path());
+    }
+
+    VILogSettings update(const VILogUpdate& changes) {
+        const std::lock_guard lock(configMutex);
+        Settings next = current;
+        if (changes.level) {
+            next.level = parseLevel(*changes.level);
+        }
+        if (changes.console) {
+            next.console = *changes.console;
+        }
+        if (changes.file) {
+            if (changes.file->empty() || changes.file->find('\0') != std::string::npos) {
+                throw std::invalid_argument("invalid log file path");
+            }
+            next.file = (configFile.parent_path() / std::filesystem::u8path(changes.file->begin(), changes.file->end())).lexically_normal();
+            std::filesystem::create_directories(configFile.parent_path() / "logs");
+            const auto root = std::filesystem::weakly_canonical(configFile.parent_path() / "logs");
+            const auto resolved = std::filesystem::exists(next.file)
+                ? std::filesystem::weakly_canonical(next.file)
+                : std::filesystem::weakly_canonical(next.file.parent_path()) / next.file.filename();
+            const auto rootText = root.generic_string();
+            const auto pathText = resolved.generic_string();
+            if (next.file.extension() != ".log" ||
+                (pathText != rootText && pathText.rfind(rootText + "/", 0) != 0)) {
+                throw std::invalid_argument("invalid log file path");
+            }
+            next.file = resolved;
+        }
+        if (changes.directoryRoll) {
+            next.directoryRoll = parseDirectoryRoll(*changes.directoryRoll);
+        }
+        if (changes.maxBytes) {
+            next.maxBytes = parseFileSize(*changes.maxBytes);
+        }
+        if (changes.maxFiles) {
+            if (*changes.maxFiles == 0 || *changes.maxFiles > 200000) {
+                throw std::invalid_argument("max_files exceeds 200000");
+            }
+            next.maxFiles = *changes.maxFiles;
+        }
+        const auto text = formatConfig(next, configFile.parent_path());
+        const auto temporary = configFile.string() + ".tmp";
+        {
+            std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+            if (!output) {
+                throw std::runtime_error("cannot write VILog configuration");
+            }
+            output << text;
+            output.flush();
+            if (!output) {
+                std::filesystem::remove(temporary);
+                throw std::runtime_error("cannot write VILog configuration");
+            }
+        }
+        std::error_code error;
+        std::filesystem::rename(temporary, configFile, error);
+        if (error) {
+            std::filesystem::remove(configFile, error);
+            error.clear();
+            std::filesystem::rename(temporary, configFile, error);
+        }
+        std::filesystem::remove(temporary);
+        if (error) {
+            throw std::runtime_error("cannot replace VILog configuration");
+        }
+        try {
+            apply(next);
+        } catch (...) {
+            throw;
+        }
+        current = next;
+        applied = text;
+        return toPublic(current, configFile.parent_path());
+    }
+
     const std::filesystem::path configFile;
-    std::mutex mutex;
+    mutable std::mutex mutex;
+    mutable std::mutex configMutex;
     std::condition_variable wakeup;
     bool stopping = false;
+    Settings current;
+    std::string applied;
     std::shared_ptr<spdlog::details::thread_pool> pool;
     std::shared_ptr<spdlog::async_logger> logger;
     std::thread watcher;
@@ -403,5 +551,22 @@ void VILogger::write(Level level, std::string_view message, const char* file, in
     impl_->logger->log(spdlog::source_loc{file, line, ""},
                        spdlogLevels[index],
                        spdlog::string_view_t{message.empty() ? "" : message.data(), message.size()});
+}
+
+VILogSettings VILogger::settings() const {
+    return impl_->snapshot();
+}
+
+VILogSettings VILogger::update(const VILogUpdate& changes) {
+    return impl_->update(changes);
+}
+
+VILogSettings VILogger::reload() {
+    return impl_->reloadFromDisk();
+}
+
+void VILogger::flush() const {
+    const std::lock_guard lock(impl_->mutex);
+    impl_->logger->flush();
 }
 }

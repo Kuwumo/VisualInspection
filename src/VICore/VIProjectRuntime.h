@@ -6,6 +6,10 @@
 #include "VIProject.h"
 #include "VITask.h"
 
+namespace vi::log {
+class VILogger;
+}
+
 #include <set>
 #include <string_view>
 
@@ -28,6 +32,8 @@ public:
     VIVariableManager& variables() noexcept { return variables_; }
     const VIVariableManager& variables() const noexcept { return variables_; }
     bool isRunning() const noexcept;
+    void setLogger(vi::log::VILogger* logger) noexcept;
+    vi::log::VILogger* logger() const noexcept { return logger_; }
 
     void createTask(std::string id);
     void removeTask(std::string_view id);
@@ -49,6 +55,7 @@ private:
     std::set<std::string> removedKeys_;
     std::vector<VIStoredVariable> savedVariables_;
     VIVariableManager variables_;
+    vi::log::VILogger* logger_ = nullptr;
     // 与 SQL 的 task_id 顺序一致，不受任务执行顺序影响。
     std::map<std::string, VITask> tasks_;
 };

@@ -2,6 +2,7 @@
 // 修改时间：2026-12-11
 
 #include "VINode.h"
+#include "VIBaseLog.h"
 
 namespace vi::core {
 VINode::VINode() noexcept = default;
@@ -21,6 +22,7 @@ const std::array<VIVariant*, VINode::inputCount>& VINode::getInputs() const noex
 
 void VINode::setInputs(const std::array<VIVariant*, inputCount>& inputs) noexcept {
     inputs_ = inputs;
+    logBase(0, "节点输入槽位已更新", __FILE__, __LINE__);
 }
 
 const std::array<VIVariant*, VINode::outputCount>& VINode::getOutputs() const noexcept {
@@ -29,6 +31,7 @@ const std::array<VIVariant*, VINode::outputCount>& VINode::getOutputs() const no
 
 void VINode::setOutputs(const std::array<VIVariant*, outputCount>& outputs) noexcept {
     outputs_ = outputs;
+    logBase(0, "节点输出槽位已更新", __FILE__, __LINE__);
 }
 
 VINodeArgs* VINode::getNodeArg() const {
@@ -37,5 +40,6 @@ VINodeArgs* VINode::getNodeArg() const {
 
 void VINode::setNodeArg(VINodeArgs* arg) {
     nodeArg_ = arg;
+    logBase(0, arg ? "节点参数已绑定" : "节点参数已解除", __FILE__, __LINE__);
 }
 }

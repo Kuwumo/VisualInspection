@@ -5,6 +5,10 @@
 
 #include "VIProjectRuntime.h"
 
+namespace vi::log {
+class VILogger;
+}
+
 #include <filesystem>
 #include <map>
 
@@ -13,7 +17,10 @@ namespace vi::core {
 class VIProjectManager {
 public:
     // 在打开工程前注册。宿主需保证工厂和销毁函数在节点生命周期内有效。
+    void setLogger(vi::log::VILogger* logger) noexcept;
     void registerNodeType(std::string typeKey, VITask::CreateNode create, VITask::DestroyNode destroy);
+    std::vector<std::string> nodeTypes() const;
+    const VITask::Factories& factories() const noexcept { return factories_; }
     void createProject(std::string name);
     void openProject(const std::filesystem::path& path);
     void switchProject(VIProjectId id);
@@ -26,6 +33,7 @@ public:
     const VIProject* project(VIProjectId id) const noexcept;
     const VIProject* currentProject() const noexcept { return project(current_); }
     const std::filesystem::path& currentPath() const noexcept;
+    const std::filesystem::path& path(VIProjectId id) const;
     bool hasUnsavedChanges() const noexcept;
     VIProjectRuntime& requireProject();
 
@@ -41,6 +49,7 @@ private:
     void activateNew(VIProjectSnapshot data, std::filesystem::path path);
 
     VITask::Factories factories_;
+    vi::log::VILogger* logger_ = nullptr;
     std::map<VIProjectId, Entry> projects_;
     VIProjectId current_ = 0;
     VIProjectId nextId_ = 1;

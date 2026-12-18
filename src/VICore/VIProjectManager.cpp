@@ -21,6 +21,30 @@ VIProjectManager::Entry::Entry(VIProjectSnapshot data, std::filesystem::path sou
                                const VITask::Factories& factories)
     : path(std::move(source)), runtime(std::move(data), path.empty(), factories) {}
 
+void VIProjectManager::setLogger(vi::log::VILogger* logger) noexcept {
+    logger_ = logger;
+    for (auto& pair : projects_) {
+        pair.second.runtime.setLogger(logger);
+    }
+}
+
+std::vector<std::string> VIProjectManager::nodeTypes() const {
+    std::vector<std::string> keys;
+    keys.reserve(factories_.size());
+    for (const auto& pair : factories_) {
+        keys.push_back(pair.first);
+    }
+    return keys;
+}
+
+const std::filesystem::path& VIProjectManager::path(VIProjectId id) const {
+    const auto it = projects_.find(id);
+    if (it == projects_.end()) {
+        throw std::out_of_range("Project ID not found");
+    }
+    return it->second.path;
+}
+
 void VIProjectManager::registerNodeType(std::string typeKey, VITask::CreateNode create,
                                         VITask::DestroyNode destroy) {
     if (typeKey.empty() || !create || !destroy ||
@@ -42,7 +66,8 @@ VIProjectId VIProjectManager::findByPath(const std::filesystem::path& path) cons
 
 void VIProjectManager::activateNew(VIProjectSnapshot data, std::filesystem::path path) {
     // 文件读取和运行时构造均成功后才切换，原有工程保持原状。
-    projects_.try_emplace(nextId_, std::move(data), std::move(path), factories_);
+    auto& entry = projects_.try_emplace(nextId_, std::move(data), std::move(path), factories_).first->second;
+    entry.runtime.setLogger(logger_);
     current_ = nextId_++;
 }
 

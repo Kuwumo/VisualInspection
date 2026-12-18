@@ -130,6 +130,7 @@ void moveTo(std::vector<T>& entries, std::size_t from, std::size_t to) {
 struct VITask::Impl {
     std::atomic<bool> running{false};
     std::vector<NodeEntry> nodes;
+    vi::log::VILogger* logger = nullptr;
     std::function<VIProjectTask&()> record;
     bool* dirty = nullptr;
 
@@ -228,6 +229,7 @@ void VITask::attachNodes(std::function<VIProjectTask&()> record, bool& dirty, co
             VINodeArgs args;
             args.id = definition.id;
             args.name = definition.name;
+            args.logger = impl_->logger;
             entry.instance = std::make_unique<TaskNode>(std::move(args), factory.create, factory.destroy);
         }
         restored.push_back(std::move(entry));
@@ -247,6 +249,9 @@ const VINode& VITask::createNode(VINodeArgs args, CreateNode create, DestroyNode
     requireIdle();
     if (!create || !destroy || args.id.empty() || impl_->find(args.id) != impl_->nodes.end()) {
         throw std::invalid_argument("Expected a unique node ID and a factory/destructor pair");
+    }
+    if (!args.logger) {
+        args.logger = impl_->logger;
     }
     impl_->nodes.push_back({args.id, std::move(typeKey),
                             std::make_unique<TaskNode>(std::move(args), create, destroy)});
@@ -351,6 +356,88 @@ void VITask::bindOutput(std::string_view id, std::size_t index, VIVariant* varia
     entry.bind(entry.outputs, index, variable, &VINode::setOutputs);
 }
 
+std::vector<VITask::NodeView> VITask::nodeViews() const {
+    std::vector<NodeView> views;
+    views.reserve(impl_->nodes.size());
+    for (const auto& entry : impl_->nodes) {
+        NodeView view;
+        view.id = entry.id;
+        view.typeKey = entry.typeKey;
+        if (!entry.instance) {
+            view.state = NodeState::Missing;
+        } else {
+            view.name = entry.instance->args.name;
+            switch (entry.instance->state) {
+            case TaskNode::State::Initialized: view.state = NodeState::Initialized; break;
+            case TaskNode::State::Pending: view.state = NodeState::Pending; break;
+            case TaskNode::State::Released: view.state = NodeState::Released; break;
+            }
+        }
+        if (impl_->record) {
+            const auto& nodes = impl_->record().nodes;
+            for (const auto& node : nodes) {
+                if (node.id == entry.id) {
+                    view.name = node.name;
+                    break;
+                }
+            }
+        }
+        views.push_back(std::move(view));
+    }
+    return views;
+}
+
+VITask::NodeView VITask::nodeView(std::string_view id) const {
+    for (auto view : nodeViews()) {
+        if (view.id == id) {
+            return view;
+        }
+    }
+    throw std::out_of_range("Task node ID not found");
+}
+
+std::vector<VITask::BindingView> VITask::bindings(std::string_view id) const {
+    auto& entry = impl_->requireNode(id)->requireInstance(this->id());
+    std::vector<BindingView> result;
+    auto collect = [&](const auto& slots, bool input) {
+        for (std::size_t slot = 0; slot < slots.pointers.size(); ++slot) {
+            const auto* variable = slots.pointers[slot];
+            if (!variable || variable == &slots.defaults[slot]) {
+                continue;
+            }
+            BindingView view;
+            view.input = input;
+            view.slot = slot;
+            view.variableId = variable->id();
+            view.project = variable->isProjectVariable();
+            view.taskId = std::string(variable->taskId());
+            result.push_back(std::move(view));
+        }
+    };
+    collect(entry.inputs, true);
+    collect(entry.outputs, false);
+    return result;
+}
+
+void VITask::initializeNode(std::string_view id) {
+    requireIdle();
+    impl_->requireNode(id)->requireInstance(this->id()).initialize();
+}
+
+void VITask::releaseNode(std::string_view id) {
+    requireIdle();
+    impl_->requireNode(id)->requireInstance(this->id()).release();
+}
+
+void VITask::setLogger(vi::log::VILogger* logger) noexcept {
+    impl_->logger = logger;
+    for (auto& entry : impl_->nodes) {
+        if (entry.instance) {
+            entry.instance->args.logger = logger;
+        }
+    }
+}
+
 void VITask::initialize() {
     requireIdle();
     for (auto& entry : impl_->nodes) {
@@ -377,7 +464,9 @@ struct VITaskRunner::Impl {
     std::exception_ptr failure;
     bool editing = false;
     bool running = false;
+    bool service = false;
     bool stopRequested = false;
+    std::string onlyNode;
     std::thread::id stoppingThread;
     VINode* active = nullptr;
 
@@ -398,6 +487,9 @@ struct VITaskRunner::Impl {
                 }
                 activeTasks.push_back(task);
                 for (const auto& entry : task->impl_->nodes) {
+                    if (!onlyNode.empty() && entry.id != onlyNode) {
+                        continue;
+                    }
                     plan.push_back(&entry.requireInstance(task->id()));
                 }
             }
@@ -490,7 +582,7 @@ struct VITaskRunner::Impl {
         runner = {};
         running = false;
         changed.notify_all();
-        if (loop) {
+        if (loop || service) {
             failure = error;
         } else if (error) {
             std::rethrow_exception(error);
@@ -523,6 +615,8 @@ VITaskRunner::Edit::~Edit() {
 void VITaskRunner::start(const std::function<std::vector<VITask*>()>& select, bool loop) {
     std::unique_lock lock(impl_->mutex);
     impl_->requireIdle();
+    impl_->service = false;
+    impl_->onlyNode.clear();
     impl_->prepare(select());
     if (impl_->plan.empty()) {
         impl_->clearPlan();
@@ -545,6 +639,68 @@ void VITaskRunner::start(const std::function<std::vector<VITask*>()>& select, bo
         impl_->clearPlan();
         throw;
     }
+}
+
+void VITaskRunner::startService(const std::function<std::vector<VITask*>()>& select, bool loop,
+                                std::string onlyNode) {
+    std::unique_lock lock(impl_->mutex);
+    impl_->requireIdle();
+    impl_->service = true;
+    impl_->onlyNode = std::move(onlyNode);
+    impl_->prepare(select());
+    impl_->onlyNode.clear();
+    if (impl_->plan.empty()) {
+        impl_->clearPlan();
+        impl_->service = false;
+        throw std::logic_error("Cannot run an empty plan");
+    }
+    impl_->stopRequested = false;
+    impl_->running = true;
+    try {
+        impl_->worker = std::thread([this, loop] { impl_->run(loop); });
+    } catch (...) {
+        impl_->running = false;
+        impl_->service = false;
+        impl_->clearPlan();
+        throw;
+    }
+}
+
+void VITaskRunner::requestStop() {
+    std::unique_lock lock(impl_->mutex);
+    if (!impl_->running) {
+        return;
+    }
+    impl_->stopRequested = true;
+    if (impl_->active) {
+        auto* node = std::exchange(impl_->active, nullptr);
+        impl_->stoppingThread = std::this_thread::get_id();
+        lock.unlock();
+        try {
+            node->stop();
+        } catch (...) {
+            lock.lock();
+            impl_->stoppingThread = {};
+            impl_->changed.notify_all();
+            throw;
+        }
+        lock.lock();
+        impl_->stoppingThread = {};
+        impl_->changed.notify_all();
+    }
+}
+
+bool VITaskRunner::tryCollect(std::exception_ptr& failure) {
+    std::lock_guard lock(impl_->mutex);
+    if (impl_->running) {
+        return false;
+    }
+    if (impl_->worker.joinable()) {
+        impl_->worker.join();
+    }
+    failure = std::exchange(impl_->failure, nullptr);
+    impl_->service = false;
+    return true;
 }
 
 bool VITaskRunner::isRunning() const {

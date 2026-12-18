@@ -1,0 +1,131 @@
+// 作者：YJ
+// 修改时间：2026-12-18
+
+#pragma once
+
+#include "VIBase/VIType.h"
+#include "vicore_export.h"
+
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace vi::core {
+struct VIError {
+    std::string code;
+    std::string message;
+    std::map<std::string, std::string> details;
+};
+
+struct VIEnumValue {
+    std::vector<std::string> aliases;
+    std::vector<std::int64_t> values;
+    std::size_t selected = 0;
+};
+
+struct VIArrayElement;
+
+struct VIValue {
+    VITypeId type = VITypeId::Unknown;
+    std::int64_t integer = 0;
+    std::uint64_t unsignedInteger = 0;
+    double real = 0;
+    bool specialReal = false;
+    bool boolean = false;
+    char character = 0;
+    std::string text;
+    bool binaryText = false;
+    std::vector<std::uint8_t> bytes;
+    std::vector<VIArrayElement> array;
+    VIEnumValue enumeration;
+};
+
+struct VIArrayElement {
+    std::uint64_t id = 0;
+    std::string name;
+    VIValue value;
+};
+
+struct VIProjectSummary {
+    std::uint64_t projectId = 0;
+    std::string name;
+};
+
+struct VIProjectView {
+    std::uint64_t projectId = 0;
+    std::string name;
+    std::optional<std::string> path;
+    std::optional<bool> dirty;
+    bool running = false;
+    std::size_t taskCount = 0;
+};
+
+struct VITaskView {
+    std::string taskId;
+    std::size_t index = 0;
+    bool selected = true;
+    std::size_t nodeCount = 0;
+    bool running = false;
+};
+
+struct VINodeView {
+    std::string nodeId;
+    std::size_t index = 0;
+    std::string typeKey;
+    std::string name;
+    std::string state;
+};
+
+struct VIMissingNode {
+    std::string nodeId;
+    std::string typeKey;
+};
+
+struct VIVariableScope {
+    bool project = true;
+    std::string taskId;
+};
+
+struct VIVariableSummary {
+    std::uint64_t variableId = 0;
+    std::string name;
+    VITypeId type = VITypeId::Unknown;
+    bool temporary = false;
+};
+
+struct VIVariableView : VIVariableSummary {
+    VIValue value;
+    std::optional<VIValue> initialValue;
+};
+
+struct VIBindingView {
+    std::string direction;
+    std::size_t slot = 0;
+    VIVariableScope scope;
+    std::uint64_t variableId = 0;
+};
+
+struct VIRunView {
+    std::uint64_t runId = 0;
+    std::uint64_t projectId = 0;
+    std::optional<std::string> taskId;
+    std::optional<std::string> nodeId;
+    std::string mode;
+    std::string state;
+    std::optional<VIError> error;
+};
+
+struct VIMetadataValue {
+    bool binary = false;
+    std::string text;
+    std::vector<std::uint8_t> bytes;
+};
+
+struct VISystemStatus {
+    std::optional<std::uint64_t> currentProjectId;
+    std::size_t openProjectCount = 0;
+    std::optional<std::uint64_t> activeRunId;
+};
+}

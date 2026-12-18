@@ -23,7 +23,7 @@ cmake --build build --config Release
 
 第三方依赖放在 `deps/`，依赖查找配置放在 `cmake/`，构建中间文件位于 `build/`。
 
-程序入口位于 `src/main.cpp`。基础模块位于 `src/VIBase/`，核心模块位于 `src/VICore/`，日志模块位于 `src/VILog/`，各自管理公开头文件、实现和 CMake 配置。主程序链接已启用的模块，日志模块使用 spdlog。
+程序入口位于 `src/main.cpp`。基础模块位于 `src/VIBase/`，核心模块位于 `src/VICore/`，协议模块位于 `src/VIProtocol/`，日志模块位于 `src/VILog/`，各自管理公开头文件、实现和 CMake 配置。主程序链接已启用的模块，日志模块使用 spdlog。启用 VICore 后，程序监听 `127.0.0.1:7777`。`main` 收到 TCP 数据后交给 `VIProtocol` 解析，协议层再调用 `VICore`。
 
 `VISUALINSPECTION_BUILD_VIBASE`、`VISUALINSPECTION_BUILD_VICORE` 和 `VISUALINSPECTION_BUILD_VILOG` 默认均为 `ON`。VICore 内部依赖 VIBase 动态库，启用 VICore 时会自动构建 VIBase。例如，以下配置构建主程序、`VIBase` 和 `VICore`。
 
@@ -54,17 +54,18 @@ target_link_libraries(MyNode PRIVATE VIBase::VIBase)
 
 节点类继承 `vi::core::VINode` 并实现其生命周期方法。运行时需要让系统能够找到 `VIBase.dll`。宿主、节点 DLL 和 VIBase 需使用兼容的编译器、架构、C++ 运行库和构建配置。输入、输出和节点参数的指针由绑定方管理生命周期。节点 DLL 如需向宿主提供节点对象，应同时提供创建和销毁入口，让对象在创建它的模块内销毁。
 
-## VICore 版本查询
+## VICore 运行时接口
 
-VICore 动态库导出 `vi::core::VICore` 类，目前仅提供静态版本查询接口。
+VICore 动态库导出 `vi::core::VICore`。`version()` 返回版本。构造实例后可管理工程、任务、节点、变量和执行。协议层和测试只通过该公开接口访问 Runtime。
 
 ```cpp
 #include "VICore/VICore.h"
 
 const char* version = vi::core::VICore::version();
+vi::core::VICore core;
 ```
 
-工程管理、任务执行、变量管理和 SQLite 存储保留为内部实现。启用 VICore 和 `BUILD_TESTING` 后，可用 `ctest --test-dir build -C Release --output-on-failure` 验证版本接口及内部模块。
+启用 VICore 和 `BUILD_TESTING` 后，可用 `ctest --test-dir build -C Release --output-on-failure` 验证公开接口、协议解析及内部模块。TCP 指令格式见 [SW-002](docs/features/SW-002-TCP指令服务.md)。
 
 ### VICore 内部变量管理
 
@@ -99,7 +100,7 @@ task.variables().remove(threshold.id());
 
 ## VILog 使用
 
-将 `src/VILog/vilog.conf` 复制到程序的工作目录，并在业务入口创建一个供各线程共用的日志实例。同一个日志文件由一个实例管理滚动。
+将 `src/VILog/vilog.conf` 复制到程序的工作目录，并在业务入口创建一个供各线程共用的日志实例。同一个日志文件由一个实例管理滚动。启用 TCP 服务时，`main` 创建该实例并注入 VIBase、VICore 和协议层。
 
 ```cpp
 #include "VILog/VILogger.h"

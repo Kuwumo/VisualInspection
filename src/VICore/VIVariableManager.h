@@ -36,6 +36,7 @@ public:
     // 构造无归属的值（如反序列化的数组元素），不在管理器内分配 ID。
     static std::unique_ptr<VIVariant> makeValue(Id id, std::string name, VITypeId type, Value initial);
     bool isTemporary(Id id) const noexcept { return initialValues_.count(id) != 0; }
+    const VIStoredValue* initialValue(Id id) const noexcept;
     // 普通赋值只改变运行值；配置初值仅供临时变量下次打开时使用。
     void setInitialValue(Id id, Value initial);
     // 查询未找到时返回 nullptr。修改名称和值不改变变量对象地址。

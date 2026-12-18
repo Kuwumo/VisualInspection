@@ -1,6 +1,6 @@
 # SW-002 TCP 指令服务与 JSON 协议 v1
 
-状态：草案，待确认（2026-12-17）。本文定义计划，不代表端口、指令或新增接口已经实现。工程文件沿用 [SW-001](SW-001-工程存储.md) 和 [VIPR v4](../VIProjectStorage.md)。
+状态：已确认（2026-12-18，按用户指示实现本协议，并采用独立协议模块与日志注入）。工程文件沿用 [SW-001](SW-001-工程存储.md) 和 [VIPR v4](../VIProjectStorage.md)。
 
 共 55 条指令：系统 3 条、工程及元数据 13 条、任务 9 条、节点及绑定 12 条、变量 7 条、执行控制 7 条、日志 4 条。第 2–9 节给出请求、回复和字段约束；首次联调按第 10 节的顺序发送。
 
@@ -12,16 +12,17 @@
 
 ### 1.1 与现有代码的关系
 
-- [main.cpp](../../src/main.cpp) 目前直接返回。拟由主程序负责网络、分帧、协议校验、路由和进程退出；不在套接字回调中操作工程对象。
-- [VICore.h](../../src/VICore/VICore.h) 只导出 `VICore::version()`。[内部实现](../../src/VICore/CMakeLists.txt) 没有作为 DLL 接口导出。计划增加由 VICore 持有状态的命令入口，接收已校验的领域请求，返回值副本或结构化错误。主程序不链接第二份 `VICoreInternal`，不持有节点或变量的裸指针。
-- 工程、任务、节点、变量命令分别适配 [VIProjectManager](../../src/VICore/VIProjectManager.h)、[VIProjectRuntime](../../src/VICore/VIProjectRuntime.h)、[VITask / VITaskRunner](../../src/VICore/VITask.h) 和 [VIVariableManager](../../src/VICore/VIVariableManager.h)。需补充只读快照（节点状态、绑定、临时初值）、按类型键创建节点、单节点初始化/释放/执行和异步运行记录。
-- `system.*` 由宿主汇总；`log.*` 由宿主调用 [VILog](../../src/VILog/VILogger.h)。现有日志支持写消息和监视配置文件，需补充生效配置查询、更新及主动重载。日志不属于某个工程。
+- [main.cpp](../../src/main.cpp) 负责创建日志、监听 `127.0.0.1:7777`、收发字节和退出清理。`main` 不解析 JSON，也不执行工程、任务或节点的运行时操作。读到数据后交给协议类，再把协议类返回的回复写回连接。写回后查询 `closeRequested()`，为真则关闭该连接。
+- 协议层独立为 `src/VIProtocol/`，构建为动态库并导出解析类。解析类负责分帧、JSON 校验、指令路由和回复编码，自己不监听端口。JSON 只出现在该模块。
+- [VICore.h](../../src/VICore/VICore.h) 扩展为持有运行时状态的公开类，覆盖工程、任务、节点、变量、绑定和执行。协议类只链接公开 `VICore`，不链接 `VICoreInternal`，不持有节点或变量的裸指针。公开方法返回值副本或结构化错误。
+- 协议类只调用公开 `VICore`。`VICore` 内部再适配 [VIProjectManager](../../src/VICore/VIProjectManager.h)、[VIProjectRuntime](../../src/VICore/VIProjectRuntime.h)、[VITask / VITaskRunner](../../src/VICore/VITask.h) 和 [VIVariableManager](../../src/VICore/VIVariableManager.h)。这些内部类不导出。`VICore` 提供只读快照（节点状态、绑定、临时初值）、按类型键创建节点、单节点初始化/释放/执行和异步运行记录。
+- `system.*` 由协议类汇总；`log.*` 由协议类调用 [VILog](../../src/VILog/VILogger.h)。`main` 创建全进程唯一的日志实例，注入 VIBase、VICore 和协议类。Runtime 按 `info`、`debug`、`err` 等现有级别记录操作。日志支持写消息、监视配置文件，以及生效配置查询、更新和主动重载。日志不属于某个工程。
 - 不改变 `.vipro` 格式。不传 DLL 路径、函数地址、内存地址或上下文；不开放任意文件读写、删除工程文件或修改历史日志。当前 [VINodeArgs](../../src/VIBase/VINodeArgs.h) 没有通用算法参数模型，首版不定义任意 `params` 写入节点的接口。任务没有独立显示名，任务 ID、节点 ID 和类型键不支持原地修改。
 
 ### 1.2 启动和退出
 
-1. 启用 VICore 时构建 TCP 服务，关闭 VICore 时保留原非服务入口。启用 VILog 时提供工作目录下的 `vilog.conf`（首次部署可复制[示例](../../src/VILog/vilog.conf)，升级不覆盖）；初始化一个共享日志实例。禁用 VILog 时服务仍可启动，所有 `log.*` 返回 `NOT_SUPPORTED`。
-2. 创建工程管理器、执行器和控制线程。宿主在打开任何工程前调用 `registerNodeType` 注册可信工厂及配对销毁函数。新建和恢复节点使用同一注册表并在初始化前注入可用的日志对象。没有工厂也可启动，`node.types` 返回空列表。
+1. 启用 VICore 时构建 VIProtocol 和 TCP 服务，关闭 VICore 时保留原非服务入口。启用 VILog 时提供工作目录下的 `vilog.conf`（首次部署可复制[示例](../../src/VILog/vilog.conf)，升级不覆盖）；`main` 初始化一个共享日志实例并注入各层。禁用 VILog 时注入空指针，服务仍可启动，所有 `log.*` 返回 `NOT_SUPPORTED`。
+2. 创建 VICore 实例和协议类。宿主在打开任何工程前通过 `VICore::registerNodeType` 注册可信工厂及配对销毁函数。当前 `main` 没有内置算法工厂，因此启动后 `node.types` 返回空列表。新建和恢复节点使用同一注册表并在初始化前把注入的日志对象写入 `VINodeArgs::logger`。没有工厂也可启动。
 3. 初始化网络并独占绑定端口，开始接收请求。已启用的日志初始化失败、工厂注册失败或端口占用时，报告具体原因，逆序清理并以非零状态退出，不静默改端口。
 4. 本机退出信号触发停止接入、拒绝新请求、取消等待、协作停止并回收执行器。退出不自动覆盖工程文件；对未保存工程给出本地告警，客户端应先保存。关闭连接、销毁工程及节点后，销毁日志实例以排空异步消息，最后卸载节点 DLL。日志队列可能仍引用 DLL 中的 `__FILE__`，启动失败回滚也须遵守此顺序。
 
@@ -302,7 +303,7 @@
 
 [VITaskRunner::start](../../src/VICore/VITask.cpp) 目前单次在调用线程同步执行，循环才启用后台线程，`stop()` 和 `wait()` 都可能阻塞。不能在唯一的收包线程里直接调用这些阻塞操作。
 
-计划保留已有 C++ 调用语义，新增服务用的异步启动路径：控制线程串行验证及冻结执行计划，工作线程运行；停止请求由独立停止路径调用执行器，完成后统一收集异常并只发布一次终态。控制线程不持锁等待工作线程，`run.wait` 用完成通知和定时器延迟回复，同一连接仍可发送 `run.stop`。断开只取消该连接的等待及待发回复，已受理操作继续完成。限制待处理队列并在积压时暂停读入，单连接同时只允许一个未完成的 `run.wait`，额外等待报 `BUSY`。
+保留已有 C++ 调用语义，服务使用异步启动路径：`VICore` 冻结执行计划后由工作线程运行；停止请求交给执行器，完成后统一收集异常并只发布一次终态。协议类的 `feed` 处理当次收到的字节并返回已经可以发送的回复。`run.wait` 若尚未结束，`feed` 不立即回复；`main` 随后调用 `poll` 取回延迟回复并写回同一连接，等待期间仍可继续 `feed` 后续的 `run.stop`。`FRAME_TOO_LARGE` 和 `RECONNECT_REQUIRED` 的回复由协议类生成，同时把 `closeRequested()` 置为真；`main` 写完该回复后关闭连接，不解析 JSON。断开时 `main` 调用 `disconnect`，只取消该连接的等待及待发回复，已受理操作继续完成。单连接同时只允许一个未完成的 `run.wait`，额外等待报 `BUSY`。第二个连接由 `main` 接受后，向协议类索取 `busyReply()` 并写回后关闭；该 JSON 仍由协议类生成，`main` 不拼接协议内容。
 
 ## 9. 日志
 
@@ -333,25 +334,25 @@
 3. `p7 → r1 → r8`：首次保存、执行并等待。将 `r8` 的 `runId` 换为 `r1` 所返回的值；超时则用新请求 ID 继续查询，失败读 `error`。
 4. `v4 → p8 → p9`：执行状态为 `succeeded` 后读取结果，保存普通变量的新值，再关闭。用 `project.open` 打开刚保存的路径后重新绑定，临时变量从初值恢复。
 
-实施分四步，文档确认后开始：
+实施分四步：
 
-1. 在主程序接入 TCP、JSON 解析和构建开关，完成分帧、校验、连接限制、系统查询及退出处理。
-2. 增加 VICore 命令入口、工厂注册与只读快照，接入工程、任务、节点、变量和绑定，复用现有存储。
-3. 接入异步执行和停止、等待、断线恢复、运行互斥，验证单节点与工程执行共享同一生命周期。
-4. 增加 VILog 配置入口与监视同步，完成 Windows 本机客户端联调、禁用模块构建及既有测试回归。
+1. 扩展 VICore 公开接口、工厂注册、只读快照和异步执行，并把日志指针注入 VIBase 与 VICore。
+2. 新建 `src/VIProtocol` 并导出解析类。`main` 监听端口，收包后交给协议类，再把回复写回。
+3. 增加 VILog 配置入口与监视同步，按级别记录 Runtime、协议和主程序日志。
+4. 完成 Windows 本机客户端联调、禁用模块构建及既有测试回归。
 
 ## 11. 验证点
 
-以下为拟新增的可执行测试及断言，均**未验证**。测试使用独立临时目录、可控测试工厂和本机 TCP 客户端，不依赖真实相机或示例算法。
+2026-12-18，VS2022 x64，`build-tcp`。Debug 与 Release 的 CTest 均为 8/8 通过。`VITcpServiceTests` 启动 `VisualInspection.exe`，连接 `127.0.0.1:7777` 完成 ping、第二连接拒绝、端口冲突和端口复用。下列各点写明本次实际执行的检查；未执行的边界标为未验证。
 
-- V1 `VITcpServiceTests.Startup`：启动后连接 7777 并 ping，端口冲突失败，拒绝第二连接，退出时节点 DLL 的最后一条日志在卸载前写出，退出后端口可复用。另用独立构建脚本验证关闭 VICore 时不启动服务、关闭 VILog 时可启动服务，不依赖禁用 VICore 后被跳过的测试目录。
-- V2 `VITcpProtocolTests.Frames`：逐字节拆中文、多帧合发、CRLF、坏 UTF-8、重复键、重复 ID、错误版本、未知指令、残帧断开；覆盖 65536/65537 个 ID、128/129 层容器、请求及响应恰好 1 MiB 和多 1 字节，写命令回包超限时无副作用。
-- V3 `VITcpProtocolTests.CommandCatalog`：逐对解析本文请求和回复，命令集合与实际路由双向一致；逐项覆盖缺字段、额外字段、互斥字段、类型错误和成功/失败信封。
-- V4 `VITcpProjectTests.Lifecycle`：新建、同文件复开、多工程切换、过期目标、元数据文本/二进制、未保存关闭、保存失败及路径越界，重开核对内容和顺序。
-- V5 `VITcpTaskNodeTests.Edit`：任务选中、排序、删除、节点命名、移动、单个与批量初始化/释放、工厂缺失、占位保存、初始化失败后补绑定重试。
-- V6 `VITcpVariableTests.RoundTrip`：第 7.2 节全部类型、64 位边界、特殊浮点、非法 Base64、非 UTF-8 元素名和别名、数组深度 32/33、枚举重复值、临时初值与当前值、跨作用域同名同 ID。
-- V7 `VITcpTaskNodeTests.Bindings`：输入输出槽位 0/255/256、错误归属、解绑、删除变量自动解绑、重开后无绑定、原绑定在失败后不变。
-- V8 `VITcpRunTests.Execution`：三个执行范围、两种模式、空计划、跳过未选中任务、混合任务整体拒绝而正常单节点可运行、执行顺序、运行时互斥、异常终态和输出变量读取。
-- V9 `VITcpRunTests.StopAndReconnect`：同连接等待期间停止、超时不取消、停止与自然完成竞争、重复停止和等待、断线重连查状态、第 101 条终态淘汰最旧记录、旧 ID 不影响新运行、退出等待清理、每次执行只停止一次。
-- V10 `VITcpLogTests.Settings`：逐项修改六键并重启核对，主动和自动重载、级别过滤、禁用日志、无效路径、写文件失败以及旧配置继续生效。
-- V11 `VITcpServiceTests.Inspection`：用测试节点执行第 10 节完整流程，核对响应 ID、输出、修改标记和重新打开后的临时初值。
+- V1 `VITcpServiceTests`：启动后连接 7777 并 ping，端口冲突时第二个进程非零退出，第二连接返回 `SERVER_BUSY`，进程结束后端口可再监听。节点 DLL 卸载前的最后一条日志、关闭 VICore 不启动服务、关闭 VILog 仍可启动：未验证。
+- V2 `VITcpProtocolTests`：逐字节拆帧、两帧合发、CRLF、坏 UTF-8、重复键、重复 ID、错误版本、未知指令、断开后丢弃残帧、128 层容器可解析、129 层容器拒绝、请求恰好 1 MiB 与多 1 字节、65536 个编号后再请求返回 `RECONNECT_REQUIRED`。响应恰好 1 MiB、写命令回包超限无副作用：未验证。
+- V3 `VITcpProtocolTests`：55 条指令均能路由且不返回 `UNKNOWN_COMMAND`；覆盖缺 `params`、额外顶层字段、顶层数组和 ping 成功信封。逐对核对本节全部示例、互斥字段和全部类型错误：未验证。
+- V4 `VITcpServiceTests`：新建两个工程、切换、列表、元数据文本和二进制、路径越界、另存、同文件复开、放弃未保存修改后关闭。过期目标、保存失败、重开核对内容和顺序：未验证。
+- V5 `VITcpServiceTests`：创建两个任务、移动、取消选中、列出已注册 `probe`、创建并改名节点、未知类型返回 `MISSING_FACTORY`。节点移动、单个与批量初始化/释放、占位保存、初始化失败后补绑定重试：未验证。
+- V6 `VITcpServiceTests`：第 7.2 节全部类型可创建，读取成功且结果含对应类型名，拒绝非规范 Int64 和非法 Base64，临时变量返回 `initialValue`。读回值与写入值逐项相等、特殊浮点、非 UTF-8 元素名和别名、数组深度 32/33、枚举重复值、跨作用域同名同 ID：未验证。
+- V7 `VITcpServiceTests`：绑定输入槽 0、绑定输出、槽位 256 返回 `INVALID_PARAMS`、解绑输出。槽位 255、错误归属、删除变量自动解绑、重开后无绑定、失败后原绑定不变：未验证。
+- V8 `VITcpServiceTests`：空任务 `once` 返回 `EMPTY_PLAN`，单节点 `once` 可启动并等到终态，循环执行期间 `project.rename` 返回 `BUSY`。工程级与任务级执行、`loop` 正常完成、跳过未选中任务、混合缺失节点、执行顺序、输出变量读取：未验证。
+- V9 `VITcpServiceTests`：循环执行中 `timeoutMs:0` 返回超时，随后停止并等待终态，`disconnect` 后仍可查 `system.status`。同连接等待期间停止、停止与自然完成竞争、第 101 条终态淘汰、旧 ID 不影响新运行：未验证。
+- V10 `VITcpServiceTests`：`log.get`、更新后回复含 `"level":"debug"` 和 `"console":false`、`log.reload`、`log.write`、拒绝 `../` 日志路径。六键逐项修改并重启核对、自动重载、级别过滤、写文件失败后旧配置继续生效、禁用 VILog 构建：未验证。
+- V11 `VITcpServiceTests`：重新绑定输出，写入阈值，单节点执行并等待终态，然后保存工程。读取输出变量、核对修改标记、关闭后重开并检查临时初值：未验证。

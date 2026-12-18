@@ -1,5 +1,7 @@
 # VIBase 动态库提供变量类型和运行时节点接口。
 add_library(VIBase SHARED
+    VIBaseLog.cpp
+    VIBaseLog.h
     VINode.cpp
     VINode.h
     VINodeArgs.h
@@ -9,6 +11,7 @@ add_library(VIBase SHARED
 )
 
 target_compile_features(VIBase PUBLIC cxx_std_17)
+target_compile_options(VIBase PRIVATE "$<$<CXX_COMPILER_ID:MSVC>:/utf-8>")
 set_target_properties(VIBase PROPERTIES CXX_VISIBILITY_PRESET hidden)
 
 include(GenerateExportHeader)
@@ -29,7 +32,7 @@ install(TARGETS VIBase EXPORT VIBaseTargets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}" COMPONENT VIBase
 )
 install(FILES
-    VINode.h VINodeArgs.h VIType.h VIVariant.h
+    VIBaseLog.h VINode.h VINodeArgs.h VIType.h VIVariant.h
     "${CMAKE_CURRENT_BINARY_DIR}/vibase_export.h"
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/VIBase"
     COMPONENT VIBase

@@ -125,6 +125,11 @@ VIVariant& VIVariableManager::create(std::string name, VITypeId type, Value init
     return *it->second;
 }
 
+const VIStoredValue* VIVariableManager::initialValue(Id id) const noexcept {
+    const auto it = initialValues_.find(id);
+    return it == initialValues_.end() ? nullptr : &it->second;
+}
+
 void VIVariableManager::setInitialValue(Id id, Value initial) {
     beforeChange();
     auto& stored = initialValues_.at(id);

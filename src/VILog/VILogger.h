@@ -5,14 +5,37 @@
 
 #include "vilog_export.h"
 
+#include <cstddef>
 #include <filesystem>
 #include <memory>
+#include <optional>
+#include <string>
 #include <string_view>
 
 namespace vi::log {
 VILOG_EXPORT const char* version() noexcept;
 
 enum class Level { trace, debug, info, warn, err, critical };
+
+// 当前生效配置。file 使用相对配置目录的 `/` 路径，maxBytes 为字节数字符串。
+struct VILogSettings {
+    std::string level = "info";
+    bool console = true;
+    std::string file = "logs/visualinspection.log";
+    std::string directoryRoll = "off";
+    std::string maxBytes = "5242880";
+    std::size_t maxFiles = 3;
+};
+
+// 只覆盖给出的字段，省略的键保持原值。
+struct VILogUpdate {
+    std::optional<std::string> level;
+    std::optional<bool> console;
+    std::optional<std::string> file;
+    std::optional<std::string> directoryRoll;
+    std::optional<std::string> maxBytes;
+    std::optional<std::size_t> maxFiles;
+};
 
 class VILogger {
 public:
@@ -24,6 +47,12 @@ public:
 
     // file must remain valid until the queued message has been written.
     VILOG_EXPORT void write(Level level, std::string_view message, const char* file, int line) const;
+
+    VILOG_EXPORT VILogSettings settings() const;
+    // 校验并应用变更，成功后写回配置文件。失败时保持原生效配置。
+    VILOG_EXPORT VILogSettings update(const VILogUpdate& changes);
+    VILOG_EXPORT VILogSettings reload();
+    VILOG_EXPORT void flush() const;
 
 private:
     struct Impl;

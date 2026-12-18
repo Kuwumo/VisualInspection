@@ -55,7 +55,15 @@ VIProjectRuntime::VIProjectRuntime(VIProjectSnapshot snapshot, bool unsaved,
     }
 }
 
+void VIProjectRuntime::setLogger(vi::log::VILogger* logger) noexcept {
+    logger_ = logger;
+    for (auto& pair : tasks_) {
+        pair.second.setLogger(logger);
+    }
+}
+
 void VIProjectRuntime::attachNodes(const std::string& id, const VITask::Factories& factories) {
+    tasks_.at(id).setLogger(logger_);
     tasks_.at(id).attachNodes([this, id]() -> VIProjectTask& {
         return *requireTaskRecord(data_, id);
     }, dirty_, factories);
@@ -160,6 +168,7 @@ void VIProjectRuntime::createTask(std::string id) {
     records.push_back({id});
     try {
         tasks_.try_emplace(id, id).first->second.projectVariables_ = &variables_;
+        tasks_.at(id).setLogger(logger_);
         attachNodes(id, {});
     } catch (...) {
         tasks_.erase(id);
@@ -204,7 +213,11 @@ void VIProjectRuntime::setTaskSelected(std::string_view id, bool selected) {
 }
 
 VITask& VIProjectRuntime::task(std::string_view id) {
-    return tasks_.at(std::string(id));
+    const auto found = tasks_.find(std::string(id));
+    if (found == tasks_.end()) {
+        throw std::out_of_range("task not found");
+    }
+    return found->second;
 }
 
 std::vector<VITask*> VIProjectRuntime::selectedTasks() {

@@ -4,9 +4,14 @@
 #pragma once
 
 #include "VIBase/VINode.h"
+
+namespace vi::log {
+class VILogger;
+}
 #include "VIBase/VIVariant.h"
 #include "VIVariableManager.h"
 
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -48,6 +53,27 @@ public:
     // 按节点顺序返回缺失工厂提示。任务含占位节点时，执行器启动前同步拒绝执行。
     std::vector<std::string> missingNodeWarnings() const;
     bool isRunning() const noexcept;
+
+    enum class NodeState { Initialized, Pending, Released, Missing };
+    struct NodeView {
+        std::string id;
+        std::string name;
+        std::string typeKey;
+        NodeState state = NodeState::Missing;
+    };
+    struct BindingView {
+        bool input = true;
+        std::size_t slot = 0;
+        std::uint64_t variableId = 0;
+        bool project = false;
+        std::string taskId;
+    };
+    std::vector<NodeView> nodeViews() const;
+    NodeView nodeView(std::string_view id) const;
+    std::vector<BindingView> bindings(std::string_view id) const;
+    void initializeNode(std::string_view id);
+    void releaseNode(std::string_view id);
+    void setLogger(vi::log::VILogger* logger) noexcept;
 
     std::string_view id() const noexcept { return variables_.origin_.taskId; }
     // 任务变量只供本任务的节点使用，随任务一起释放。
@@ -97,6 +123,11 @@ public:
 
     // 在锁内获取任务列表，直到所有节点结束前禁止编辑。
     void start(const std::function<std::vector<VITask*>()>& select, bool loop);
+    // 服务路径：单次和循环都在后台线程执行。onlyNode 非空时只执行该节点。
+    void startService(const std::function<std::vector<VITask*>()>& select, bool loop,
+                      std::string onlyNode = {});
+    void requestStop();
+    bool tryCollect(std::exception_ptr& failure);
     bool isRunning() const;
     // stop 请求协作停止并等待本轮清理。节点自身调用时仅请求停止。
     // wait 等待执行结束。两者都会将后台执行异常传回调用方。
