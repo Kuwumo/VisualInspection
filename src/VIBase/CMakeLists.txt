@@ -6,6 +6,7 @@ add_library(VIBase SHARED
     VINode.cpp
     VINode.h
     VINodeArgs.h
+    VIPluginAPI.h
     VIType.h
     VIVariant.cpp
     VIVariant.h
@@ -34,7 +35,7 @@ install(TARGETS VIBase EXPORT VIBaseTargets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}" COMPONENT VIBase
 )
 install(FILES
-    VIBaseLog.h VIJson.h VINode.h VINodeArgs.h VIType.h VIVariant.h
+    VIBaseLog.h VIJson.h VINode.h VINodeArgs.h VIPluginAPI.h VIType.h VIVariant.h
     "${CMAKE_CURRENT_BINARY_DIR}/vibase_export.h"
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/VIBase"
     COMPONENT VIBase

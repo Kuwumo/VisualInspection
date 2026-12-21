@@ -22,7 +22,7 @@ int main() try {
     std::filesystem::copy_file(DEFAULT_TOOLBOX, work / "bad.db");
     expect("TOOLBOX_INVALID", [&] { core.loadToolbox(work / "bad.db"); });
     for (auto sql : {
-        "PRAGMA application_id=0", "PRAGMA user_version=2", "DROP TABLE nodes", "ALTER TABLE nodes ADD COLUMN unexpected TEXT",
+        "PRAGMA application_id=0", "PRAGMA user_version=3", "DROP TABLE nodes", "ALTER TABLE nodes ADD COLUMN unexpected TEXT",
         "DELETE FROM settings WHERE key='listen_host'", "UPDATE settings SET value='077' WHERE key='listen_port'",
         "UPDATE settings SET value='../dir' WHERE key='project_directory'",
         "UPDATE settings SET value='0.0.0.0' WHERE key='listen_host'",

@@ -17,7 +17,7 @@
 
 | 问题 | 设计决定 | 对使用的影响 |
 | --- | --- | --- |
-| 工具箱是否提供节点工厂？ | 只保存类型声明和输入输出定义。创建、销毁函数仍由宿主 `registerNodeType()` 注册。 | 可用工具列表取工具箱声明与已注册工厂的交集。工具箱不记录 DLL 路径或函数地址。 |
+| 工具箱如何定位工厂？ | v2 通过 `library` 指定插件，NULL 使用宿主注册工厂。 | 数据库不保存函数地址。详见 [SW-005](features/SW-005-工具箱动态库插件管理.md)。 |
 | 输入输出如何存放？ | 每个节点一行，`inputs`、`outputs` 各保存一份 JSON 文本。 | 查询和绑定都按这份定义解释有效槽位。未列出的槽位视为未使用。 |
 | 支持哪些变量类型？ | 由 `variable_types` 列出。`type_id` 和 `name` 必须与 [VITypeId](../src/VIBase/VIType.h) 一致。 | 创建变量和声明槽位类型时，只能使用本表中的类型。首版不含 `Custom`。 |
 | Runtime 版本放在哪里？ | 作为系统设置表的必填键 `runtime_version`。 | 必须与当前 `VICore::version()` 完全一致，否则拒绝加载。 |
@@ -40,7 +40,7 @@
 | `name` | TEXT | 工具箱中的分组显示名 | 非空串，文件内唯一 | `'检测'` |
 | `position` | INTEGER | 工具箱中的分组排列序号，从 1 开始 | 正整数，文件内唯一 | `2` |
 
-分组只有一层，没有父分组字段。分组可以暂时没有节点；加载时保留该分组定义。对外返回可用工具时，若某分组在与已注册工厂求交后没有剩余节点，则省略该分组。
+分组只有一层。加载时保留空分组，查询时省略没有可见节点的分组。
 
 ### 2.2 节点表 `nodes`
 
@@ -54,6 +54,9 @@
 | `position` | INTEGER | 所属分组内的排列序号，从 1 开始 | 正整数，同一分组内唯一 | `1` |
 | `inputs` | TEXT | 有效输入槽位定义 | JSON 数组，规则见第 2.5 节 | `'[{"slot":0,"name":"image","type":"Struct","required":true}]'` |
 | `outputs` | TEXT | 有效输出槽位定义 | JSON 数组，规则见第 2.5 节 | `'[{"slot":0,"name":"matched","type":"Bool","required":true}]'` |
+| `library` | TEXT | v2 插件相对路径 | NULL 表示宿主工厂，插件路径以程序旁的 Tools 为根，用正斜杠分隔 | `System/VIText.dll` |
+| `enabled` | INTEGER | v2 启用标记 | 0 或 1，默认 1 | 1 |
+| `version` | TEXT | v2 工具发布版本 | 可空，接口版本由 getApiVersion 校验 | `1.0.0` |
 
 同一种类型在一个工具箱中只出现一次，也只属于一个分组。显示名可以与工程中的节点实例名不同；创建实例时仍由调用方传入实例显示名。`inputs` 和 `outputs` 允许为 `[]`，表示该方向没有可绑定槽位。节点实现仍保留 [VINode](../src/VIBase/VINode.h) 的 256 个输入槽位和 256 个输出槽位；工具箱只声明其中有效的槽位。
 
@@ -152,6 +155,9 @@ CREATE TABLE nodes (
              CHECK (typeof(inputs) = 'text' AND inputs <> '' AND instr(inputs, char(0)) = 0),
     outputs  TEXT NOT NULL
              CHECK (typeof(outputs) = 'text' AND outputs <> '' AND instr(outputs, char(0)) = 0),
+    library  TEXT CHECK (library IS NULL OR (typeof(library)='text' AND library<>'')),
+    enabled  INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+    version  TEXT CHECK (version IS NULL OR (typeof(version)='text' AND version<>'')),
     UNIQUE (group_id, position),
     FOREIGN KEY (group_id) REFERENCES node_groups(id)
 );
@@ -223,7 +229,7 @@ INSERT INTO settings (key, value) VALUES
     ('log_config', 'vilog.conf');
 
 PRAGMA application_id = 0x56494346;
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 COMMIT;
 ```
 
@@ -277,13 +283,13 @@ ORDER BY key;
 - 变量类型表仍为 17 种。创建 `Custom` 变量会被拒绝。
 - 系统设置给出监听 `127.0.0.1:7777`、工程目录 `projects`、启用日志并读取工作目录下的 `vilog.conf`。
 
-软件对外返回的可用工具还要再与已注册工厂求交，并按分组组织。仅出现在工具箱、尚未注册工厂的类型不会进入可用列表，也不能创建。求交后没有可用节点的分组不返回。
+对外返回已启用的插件以及有宿主工厂的已启用类型。查询不检查 DLL 是否可加载。指定 DLL 的类型与同名宿主工厂冲突时拒绝后到的声明。
 
 ## 5. 工具箱读取
 
 **文件位置。** 默认路径是可执行文件所在目录下的 `toolbox.viconf`。调用方也可以向 VICore 传入其他 `.viconf` 路径。扩展名必须为 `.viconf`。
 
-**文件校验。** 打开前检查文件存在且可按 SQLite 只读打开，然后检查 `application_id = 0x56494346`（VICF）和 `user_version = 1`。任一项不符则拒绝加载。仅支持该格式，不迁移已有数据库。
+**文件校验。** 只读打开 SQLite 文件，检查 `application_id = 0x56494346`（VICF）和结构版本 `user_version`。支持 1 和 2。v1 仍按原六列读取，默认启用并使用宿主工厂，不原地迁移。两版都要求 runtime_version 与运行时一致。
 
 **加载。** 在同一读事务内读取四张表。先读系统设置并核对必填键和 `runtime_version`，再读变量类型表，然后按 `position` 读取分组，最后按分组顺序和组内 `position` 读取节点并解析输入输出 JSON。类型表为空、必填键缺失、节点引用了不存在的分组、组内序号重复、JSON 非法、槽位类型未在类型表中声明，或版本不一致时，拒绝加载。失败不保留半份工具箱快照。
 

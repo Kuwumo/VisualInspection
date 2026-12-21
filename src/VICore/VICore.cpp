@@ -3,6 +3,7 @@
 
 #include "VICore.h"
 #include "VIToolbox.h"
+#include "VIPluginManager.h"
 #include "VIBase/VIBaseLog.h"
 #include "VIBase/VINode.h"
 #include "VIBase/VIVariant.h"
@@ -259,7 +260,29 @@ struct VICore::Impl {
         if (!toolbox) fail("TOOLBOX_REQUIRED", "尚未加载工具箱");
         return *toolbox;
     }
+    // Members are destroyed in reverse order. All tasks must die before their DLLs.
+    detail::VIPluginManager plugins;
     VIProjectManager manager;
+    VITask::Factory resolve(const std::string& key) {
+        if (!toolbox || !toolbox->sources.count(key)) return {nullptr, nullptr, {}, "Unknown type"};
+        const auto& source = toolbox->sources.at(key);
+        if (!source.enabled) return {nullptr, nullptr, {}, "Disabled tool"};
+        if (source.library.empty()) {
+            const auto& factories = manager.factories();
+            auto it = factories.find(key);
+            if (it != factories.end()) return it->second;
+            return {nullptr, nullptr, {}, "Missing host factory"};
+        }
+        try {
+            auto factory = plugins.load(source.library);
+            factory.library = source.library;
+            return factory;
+        } catch (const std::exception& e) {
+            auto reason = source.library + ": " + e.what();
+            logAt(logger, 3, key + ": " + reason);
+            return {nullptr, nullptr, source.library, reason};
+        }
+    }
     VITaskRunner runner;
     mutable std::mutex mutex;
     std::deque<VIRunView> runs;
@@ -394,8 +417,9 @@ struct VICore::Impl {
                 }
                 ++nodes;
             } else {
-                if (!task->missingNodeWarnings().empty()) {
-                    fail("MISSING_FACTORY", "任务包含缺失工厂的节点", {{"taskId", std::string(task->id())}});
+                const auto warnings = task->missingNodeWarnings();
+                if (!warnings.empty()) {
+                    fail("MISSING_FACTORY", "任务包含缺失工厂的节点", {{"taskId", std::string(task->id())}, {"reason", warnings.front()}});
                 }
                 nodes += task->nodeCount();
             }
@@ -442,6 +466,9 @@ void VICore::setLogger(vi::log::VILogger* logger) noexcept {
 }
 
 void VICore::registerNodeType(std::string typeKey, VINode* (*create)(), void (*destroy)(VINode*)) {
+    if (impl_->toolbox && impl_->toolbox->sources.count(typeKey) &&
+        !impl_->toolbox->sources.at(typeKey).library.empty())
+        fail("INVALID_PARAMS", "节点类型已指定插件", {{"typeKey", typeKey}});
     try {
         impl_->manager.registerNodeType(std::move(typeKey), create, destroy);
     } catch (const std::exception& error) {
@@ -452,7 +479,11 @@ void VICore::registerNodeType(std::string typeKey, VINode* (*create)(), void (*d
 void VICore::loadToolbox(const std::filesystem::path& path) {
     if (impl_->toolbox) fail("TOOLBOX_INVALID", "工具箱已加载");
     try {
-        impl_->toolbox.emplace(detail::readToolbox(path, version()));
+        auto box = detail::readToolbox(path, version());
+        for (const auto& [key, source] : box.sources)
+            if (!source.library.empty() && impl_->manager.factories().count(key))
+                throw std::runtime_error("Plugin conflicts with host factory: " + key);
+        impl_->toolbox.emplace(std::move(box));
     } catch (const detail::VersionMismatch& e) {
         fail("TOOLBOX_VERSION_MISMATCH", e.what());
     } catch (const std::exception& e) {
@@ -465,7 +496,9 @@ std::vector<VINodeGroupView> VICore::nodeTypes() const {
     for (const auto& group : impl_->requireToolbox().groups) {
         VINodeGroupView available{group.groupId, group.name, {}};
         for (const auto& node : group.types) {
-            if (impl_->manager.factories().count(node.typeKey)) available.types.push_back(node);
+            const auto& source = impl_->toolbox->sources.at(node.typeKey);
+            if (source.enabled && (!source.library.empty() || impl_->manager.factories().count(node.typeKey)))
+                available.types.push_back(node);
         }
         if (!available.types.empty()) result.push_back(std::move(available));
     }
@@ -513,11 +546,7 @@ std::uint64_t VICore::createProject(std::string name) {
 std::uint64_t VICore::openProject(const std::filesystem::path& path) {
     impl_->requireEditable();
     try {
-        VITask::Factories available;
-        for (const auto& entry : impl_->manager.factories()) {
-            if (impl_->toolbox && impl_->toolbox->find(entry.first)) available.insert(entry);
-        }
-        impl_->manager.openProject(path, &available);
+        impl_->manager.openProject(path, [this](const auto& key) { return impl_->resolve(key); });
     } catch (const std::exception& error) {
         auto mapped = mapException(error);
         if (mapped.code == "INTERNAL_ERROR" || mapped.code == "INVALID_PARAMS") {
@@ -766,19 +795,18 @@ std::vector<VIMissingNode> VICore::missingNodes(std::uint64_t projectId, const s
 
 std::string VICore::createNode(std::uint64_t projectId, const std::string& taskId, std::string nodeId,
                                std::string typeKey, std::string name) {
-    const auto& box = impl_->requireToolbox();
+    impl_->requireToolbox();
     auto& project = impl_->requireProject(projectId, true);
-    const auto& factories = impl_->manager.factories();
-    const auto factory = factories.find(typeKey);
-    if (!box.find(typeKey) || factory == factories.end()) {
-        fail("MISSING_FACTORY", "缺少节点工厂", {{"typeKey", typeKey}});
+    const auto factory = impl_->resolve(typeKey);
+    if (!factory.error.empty()) {
+        fail("MISSING_FACTORY", "缺少节点工厂", {{"typeKey", typeKey}, {"reason", factory.error}});
     }
     VINodeArgs args;
     args.id = nodeId;
     args.name = std::move(name);
     args.logger = impl_->logger;
     try {
-        project.task(taskId).createNode(std::move(args), factory->second.create, factory->second.destroy, typeKey);
+        project.task(taskId).createNode(std::move(args), factory.create, factory.destroy, typeKey);
         return stateName(project.task(taskId).nodeView(nodeId).state);
     } catch (const VIFault&) {
         throw;
@@ -786,6 +814,11 @@ std::string VICore::createNode(std::uint64_t projectId, const std::string& taskI
         auto mapped = mapException(error);
         if (mapped.code != "NOT_FOUND" && mapped.code != "MISSING_FACTORY") {
             mapped.code = "NODE_ERROR";
+            if (!factory.library.empty()) {
+                mapped.details["typeKey"] = typeKey;
+                mapped.details["library"] = factory.library;
+                mapped.details["reason"] = error.what();
+            }
         }
         throw VIFault(std::move(mapped));
     }

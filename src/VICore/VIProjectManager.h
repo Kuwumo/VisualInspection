@@ -22,7 +22,8 @@ public:
     std::vector<std::string> nodeTypes() const;
     const VITask::Factories& factories() const noexcept { return factories_; }
     void createProject(std::string name);
-    void openProject(const std::filesystem::path& path, const VITask::Factories* allowed = nullptr);
+    using ResolveFactory = std::function<VITask::Factory(const std::string&)>;
+    void openProject(const std::filesystem::path& path, ResolveFactory resolve = {});
     void switchProject(VIProjectId id);
     void closeProject(bool discardUnsavedChanges = false);
     void saveProject();

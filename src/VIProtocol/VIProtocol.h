@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include "vipprotocol_export.h"
+#include "viprotocol_export.h"
 
 #include <filesystem>
 #include <string>
@@ -19,7 +19,7 @@ class VILogger;
 
 namespace vi::protocol {
 // 解析 TCP 字节流并调用 VICore。不监听端口，回复由调用方写回连接。
-class VIPPROTOCOL_EXPORT VIProtocol {
+class VIPROTOCOL_EXPORT VIProtocol {
 public:
     VIProtocol(vi::core::VICore& core, vi::log::VILogger* logger, std::filesystem::path workDirectory);
     ~VIProtocol();

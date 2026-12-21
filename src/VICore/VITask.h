@@ -28,8 +28,10 @@ public:
     using CreateNode = VINode* (*)();
     using DestroyNode = void (*)(VINode*);
     struct Factory {
-        CreateNode create;
-        DestroyNode destroy;
+        CreateNode create = nullptr;
+        DestroyNode destroy = nullptr;
+        std::string library;
+        std::string error;
     };
     using Factories = std::map<std::string, Factory>;
 

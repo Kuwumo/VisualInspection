@@ -24,6 +24,9 @@ CREATE TABLE nodes (
              CHECK (typeof(inputs) = 'text' AND inputs <> '' AND instr(inputs, char(0)) = 0),
     outputs  TEXT NOT NULL
              CHECK (typeof(outputs) = 'text' AND outputs <> '' AND instr(outputs, char(0)) = 0),
+    library  TEXT CHECK (library IS NULL OR (typeof(library)='text' AND library<>'')),
+    enabled  INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+    version  TEXT CHECK (version IS NULL OR (typeof(version)='text' AND version<>'')),
     UNIQUE (group_id, position),
     FOREIGN KEY (group_id) REFERENCES node_groups(id)
 );
@@ -95,5 +98,5 @@ INSERT INTO settings (key, value) VALUES
     ('log_config', 'vilog.conf');
 
 PRAGMA application_id = 0x56494346;
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 COMMIT;

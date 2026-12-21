@@ -76,14 +76,23 @@ void VIProjectManager::createProject(std::string name) {
     activateNew({{std::move(name), {}, {}}, {}}, {});
 }
 
-void VIProjectManager::openProject(const std::filesystem::path& path, const VITask::Factories* allowed) {
+void VIProjectManager::openProject(const std::filesystem::path& path, ResolveFactory resolve) {
     auto source = fullPath(path);
     if (auto id = findByPath(source)) {
         switchProject(id);
         return;
     }
     auto data = detail::readProject(source);
-    activateNew(std::move(data), std::move(source), allowed);
+    VITask::Factories available;
+    if (resolve) {
+        for (const auto& task : data.project.tasks) {
+            for (const auto& node : task.nodes) {
+                if (!available.count(node.typeKey))
+                    available.emplace(node.typeKey, resolve(node.typeKey));
+            }
+        }
+    }
+    activateNew(std::move(data), std::move(source), resolve ? &available : nullptr);
 }
 
 void VIProjectManager::switchProject(VIProjectId id) {

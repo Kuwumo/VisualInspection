@@ -57,7 +57,8 @@ bool portOpen() {
     return open;
 }
 
-PROCESS_INFORMATION startServer(const std::filesystem::path& work) {
+PROCESS_INFORMATION startServer(const std::filesystem::path& work,
+                                const std::filesystem::path& executable = VISUALINSPECTION_EXE) {
     std::filesystem::create_directories(work / "projects");
     std::filesystem::create_directories(work / "logs");
 #ifdef VISUALINSPECTION_VILOG_CONF
@@ -67,7 +68,7 @@ PROCESS_INFORMATION startServer(const std::filesystem::path& work) {
     STARTUPINFOW info{};
     info.cb = sizeof(info);
     PROCESS_INFORMATION process{};
-    std::wstring exe = std::filesystem::path(VISUALINSPECTION_EXE).wstring();
+    std::wstring exe = executable.wstring();
     std::wstring cmd = L"\"" + exe + L"\"";
     std::wstring directory = work.wstring();
     check(CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
@@ -95,7 +96,16 @@ void startup() {
 #ifdef _WIN32
     check(!portOpen(), "V1 port must be free");
     const auto work = makeWork("vi-service-startup");
-    auto process = startServer(work);
+    // Use an isolated deployment so the installed toolbox stays untouched.
+    const std::filesystem::path original = VISUALINSPECTION_EXE;
+    const auto executable = work / original.filename();
+    std::filesystem::copy_file(original, executable);
+    for (const auto& file : std::filesystem::directory_iterator(original.parent_path()))
+        if (file.path().extension() == ".dll")
+            std::filesystem::copy_file(file.path(), work / file.path().filename());
+    const auto catalog = work / "toolbox.viconf";
+    std::filesystem::copy_file(DEFAULT_TOOLBOX, catalog);
+    auto process = startServer(work, executable);
     check(contains(tcpExchange("{\"v\":1,\"id\":\"s1\",\"cmd\":\"system.ping\",\"params\":{}}"), "\"pong\":true"), "V1 ping");
 
     SOCKET first = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -126,9 +136,24 @@ void startup() {
 
     stopServer(process);
     check(!portOpen(), "V1 port released");
-    auto again = startServer(work);
-    check(contains(tcpExchange("{\"v\":1,\"id\":\"s3\",\"cmd\":\"system.ping\",\"params\":{}}"), "\"pong\":true"),
-          "V1 port reuse");
+    const auto plugin = std::filesystem::path("Tools/Tests/VIPluginProbe.dll");
+    std::filesystem::create_directories((work / plugin).parent_path());
+    std::filesystem::copy_file(original.parent_path() / plugin, work / plugin);
+    std::filesystem::copy_file(fixture(work, "UPDATE nodes SET library='Tests/VIPluginProbe.dll' WHERE type_key='probe'"),
+                               catalog, std::filesystem::copy_options::overwrite_existing);
+    auto again = startServer(work, executable);
+    try {
+        check(contains(tcpExchange(R"({"v":1,"id":"s3","cmd":"system.ping","params":{}})"), "\"pong\":true"), "V1 port reuse");
+        check(contains(tcpExchange(R"({"v":1,"id":"p0","cmd":"node.types","params":{}})"), "probe"), "plugin catalog");
+        check(contains(tcpExchange(R"({"v":1,"id":"p1","cmd":"project.create","params":{"name":"demo"}})"), "\"ok\":true"), "plugin project");
+        check(contains(tcpExchange(R"({"v":1,"id":"p2","cmd":"task.create","params":{"projectId":"1","taskId":"t"}})"), "\"ok\":true"), "plugin task");
+        check(contains(tcpExchange(R"({"v":1,"id":"p3","cmd":"node.create","params":{"projectId":"1","taskId":"t","nodeId":"n","typeKey":"probe","name":"test"}})"), "\"ok\":true"), "plugin node");
+        check(contains(tcpExchange(R"({"v":1,"id":"p4","cmd":"task.run","params":{"projectId":"1","taskId":"t","mode":"once"}})"), "runId"), "plugin run");
+        check(contains(tcpExchange(R"({"v":1,"id":"p5","cmd":"run.wait","params":{"runId":"1","timeoutMs":3000}})"), "\"state\":\"succeeded\""), "plugin completion");
+    } catch (...) {
+        stopServer(again);
+        throw;
+    }
     stopServer(again);
     std::filesystem::remove_all(work);
 #endif

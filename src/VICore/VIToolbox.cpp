@@ -1,4 +1,5 @@
 #include "VIToolbox.h"
+#include "VIPluginManager.h"
 #include "VIBase/VIJson.h"
 #include <sqlite3.h>
 #include <algorithm>
@@ -26,6 +27,9 @@ public:
         if (rc != SQLITE_DONE && rc != SQLITE_ROW)
             throw std::runtime_error(sqlite3_errmsg(sqlite3_db_handle(stmt.get())));
         return rc == SQLITE_ROW;
+    }
+    std::string optionalText(int i) {
+        return sqlite3_column_type(stmt.get(), i) == SQLITE_NULL ? std::string{} : text(i);
     }
     std::string text(int i) {
         require(sqlite3_column_type(stmt.get(), i) == SQLITE_TEXT, "Expected TEXT");
@@ -137,7 +141,8 @@ std::vector<VISlotView> readSlots(const std::string& text, const VIToolbox& box)
     return slots;
 }
 
-void readGroups(sqlite3* db, VIToolbox& box) {
+void readGroups(sqlite3* db, VIToolbox& box, bool v2) {
+    std::set<std::filesystem::path, PluginPathLess> libraries;
     std::map<std::string, std::size_t> index;
     std::set<std::string> names, keys;
     Rows groups(db, "SELECT id,name,position FROM node_groups ORDER BY position");
@@ -149,8 +154,10 @@ void readGroups(sqlite3* db, VIToolbox& box) {
         last = groups.integer(2);
         box.groups.push_back({id, name, {}});
     }
-    Rows nodes(db, "SELECT n.type_key,n.group_id,n.name,n.position,n.inputs,n.outputs FROM nodes n "
-                   "LEFT JOIN node_groups g ON g.id=n.group_id COLLATE BINARY ORDER BY g.position,n.position");
+    std::string query = "SELECT n.type_key,n.group_id,n.name,n.position,n.inputs,n.outputs";
+    if (v2) query += ",n.library,n.enabled,n.version";
+    query += " FROM nodes n LEFT JOIN node_groups g ON g.id=n.group_id COLLATE BINARY ORDER BY g.position,n.position";
+    Rows nodes(db, query.c_str());
     std::vector<sqlite3_int64> positions(box.groups.size());
     while (nodes.next()) {
         auto key = nodes.text(0), group = nodes.text(1);
@@ -159,6 +166,16 @@ void readGroups(sqlite3* db, VIToolbox& box) {
         require(nodes.integer(3) > positions[i], "Invalid node position: " + key);
         positions[i] = nodes.integer(3);
         try {
+            auto& source = box.sources[key];
+            if (v2) {
+                const auto enabled = nodes.integer(7);
+                require(enabled == 0 || enabled == 1, "Invalid enabled flag");
+                source = {nodes.optionalText(6), enabled == 1, nodes.optionalText(8)};
+                if (!source.library.empty()) {
+                    auto path = pluginPath(source.library);
+                    require(libraries.insert(path).second, "Duplicate library: " + source.library);
+                }
+            }
             box.groups[i].types.push_back({key, nodes.text(2), readSlots(nodes.text(4), box),
                                            readSlots(nodes.text(5), box)});
         } catch (const std::exception& e) {
@@ -197,7 +214,10 @@ VIToolbox readToolbox(const std::filesystem::path& path, const char* version) {
         require(rows.next() && rows.integer(0) == expected, sql);
     };
     check("PRAGMA application_id", 0x56494346);
-    check("PRAGMA user_version", 1);
+    Rows format(raw, "PRAGMA user_version");
+    require(format.next(), "Missing toolbox version");
+    const auto revision = format.integer(0);
+    require(revision == 1 || revision == 2, "Unsupported toolbox version");
     check("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN "
           "('settings','variable_types','node_groups','nodes')", 4);
     // Check declared columns even when the catalog has no groups or nodes.
@@ -216,12 +236,14 @@ VIToolbox readToolbox(const std::filesystem::path& path, const char* version) {
     schema("settings", {{"key","TEXT"},{"value","TEXT"}});
     schema("variable_types", {{"type_id","INTEGER"},{"name","TEXT"},{"category","INTEGER"}});
     schema("node_groups", {{"id","TEXT"},{"name","TEXT"},{"position","INTEGER"}});
-    schema("nodes", {{"type_key","TEXT"},{"group_id","TEXT"},{"name","TEXT"},
-                     {"position","INTEGER"},{"inputs","TEXT"},{"outputs","TEXT"}});
+    std::map<std::string, std::string> columns{{"type_key","TEXT"},{"group_id","TEXT"},{"name","TEXT"},
+                                             {"position","INTEGER"},{"inputs","TEXT"},{"outputs","TEXT"}};
+    if (revision == 2) columns.insert({{"library","TEXT"},{"enabled","INTEGER"},{"version","TEXT"}});
+    schema("nodes", columns);
     VIToolbox box;
     readSettings(raw, box, version);
     readVariables(raw, box);
-    readGroups(raw, box);
+    readGroups(raw, box, revision == 2);
     exec("COMMIT");
     return box;
 }

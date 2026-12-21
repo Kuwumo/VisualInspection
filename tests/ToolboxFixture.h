@@ -9,7 +9,7 @@ inline auto fixture(const std::filesystem::path& work, const std::string& change
     check(sqlite3_open(path.u8string().c_str(), &db) == SQLITE_OK, "open fixture");
     std::string sql = R"(
         INSERT INTO node_groups VALUES ('empty','Empty',1),('test','Test',2);
-        INSERT INTO nodes VALUES ('other','empty','Other',1,'[]','[]'),
+        INSERT INTO nodes(type_key,group_id,name,position,inputs,outputs) VALUES ('other','empty','Other',1,'[]','[]'),
             ('probe','test','Probe',1,
              '[{"slot":255,"name":"extra","type":"Bool","required":false},{"slot":0,"name":"in","type":"Int32","required":true}]',
              '[{"slot":0,"name":"out","type":"Bool","required":true}]');

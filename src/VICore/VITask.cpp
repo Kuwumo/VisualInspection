@@ -45,6 +45,10 @@ struct Slots {
     }
 };
 
+struct FactoryFailure : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 // 单独分配，节点列表扩容、删除时不移动已绑定的参数和变量。
 // node 最后声明，确保销毁节点时所有绑定仍然有效。
 struct TaskNode {
@@ -58,7 +62,7 @@ struct TaskNode {
     TaskNode(VINodeArgs arg, VITask::CreateNode create, VITask::DestroyNode destroy)
         : args(std::move(arg)), node(create(), destroy) {
         if (!node) {
-            throw std::runtime_error("Node factory returned null");
+            throw FactoryFailure("Node factory returned null");
         }
         node->setNodeArg(&args);
         node->setInputs(inputs.pointers);
@@ -103,9 +107,11 @@ struct NodeEntry {
     std::string id;
     std::string typeKey;
     std::unique_ptr<TaskNode> instance;
+    std::string error;
 
     std::string warning(std::string_view taskId) const {
-        return "Missing node factory: task=" + std::string(taskId) + ", id=" + id + ", typeKey=" + typeKey;
+        return "Missing node factory: task=" + std::string(taskId) + ", id=" + id + ", typeKey=" + typeKey +
+               (error.empty() ? "" : ", " + error);
     }
 
     TaskNode& requireInstance(std::string_view taskId) const {
@@ -223,6 +229,11 @@ void VITask::attachNodes(std::function<VIProjectTask&()> record, bool& dirty, co
         auto it = factories.find(definition.typeKey);
         if (it != factories.end()) {
             const auto& factory = it->second;
+            if (!factory.error.empty()) {
+                entry.error = factory.error;
+                restored.push_back(std::move(entry));
+                continue;
+            }
             if (!factory.create || !factory.destroy) {
                 throw std::invalid_argument("Expected a factory/destructor pair");
             }
@@ -230,7 +241,12 @@ void VITask::attachNodes(std::function<VIProjectTask&()> record, bool& dirty, co
             args.id = definition.id;
             args.name = definition.name;
             args.logger = impl_->logger;
-            entry.instance = std::make_unique<TaskNode>(std::move(args), factory.create, factory.destroy);
+            try {
+                entry.instance = std::make_unique<TaskNode>(std::move(args), factory.create, factory.destroy);
+            } catch (const FactoryFailure& e) {
+                if (factory.library.empty()) throw;
+                entry.error = factory.library + ": " + e.what();
+            }
         }
         restored.push_back(std::move(entry));
     }

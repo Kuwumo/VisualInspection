@@ -1,5 +1,7 @@
 # 动态库和单元测试复用内部实现，内部类无需导出。
 add_library(VICoreInternal OBJECT
+    VIPluginManager.cpp
+    VIPluginManager.h
     VIToolbox.cpp
     VIToolbox.h
     VIVariableManager.cpp

@@ -5,6 +5,12 @@
 
 namespace vi::core::detail {
 struct VIToolbox {
+    struct Source {
+        std::string library;
+        bool enabled = true;
+        std::string version;
+    };
+    std::map<std::string, Source> sources;
     VIToolboxSettings settings;
     std::map<std::string, std::string> values;
     std::vector<VIVariableTypeView> variables;
