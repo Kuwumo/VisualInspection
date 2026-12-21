@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <variant>
 #include <vector>
@@ -46,10 +47,16 @@ using VIBytes = std::vector<std::uint8_t>;
 using VIProjectInfo = std::variant<std::string, VIBytes>;
 
 // 工程的可保存数据，运行时对象由 VIProjectRuntime 持有。
+struct VIProjectIdentity {
+    std::string uid;
+    std::optional<std::string> createdAt, updatedAt;
+};
+
 struct VIProject {
     std::string name;
     std::vector<VIProjectTask> tasks;
     std::map<std::string, VIProjectInfo> metadata; // name 以外的基础信息
+    VIProjectIdentity identity;
 };
 
 // 独立的保存快照，不持有运行时对象或绑定指针。

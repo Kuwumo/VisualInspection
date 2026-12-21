@@ -7,6 +7,7 @@
 int main(int argc, char** argv) {
     if (argc != 3) return 1;
     std::ifstream file(argv[1]);
+    if (!file) return 1;
     std::string sql(std::istreambuf_iterator<char>{file}, {});
     if (sql.empty()) return 1;
     std::filesystem::path output(argv[2]);

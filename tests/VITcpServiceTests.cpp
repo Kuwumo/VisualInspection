@@ -22,14 +22,40 @@
 
 namespace {
 #ifdef _WIN32
+unsigned short testPort = 0;
+
+void selectTestPort() {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    check(s != INVALID_SOCKET, "test socket");
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int size = sizeof(address);
+    const bool assigned = bind(s, reinterpret_cast<sockaddr*>(&address), size) == 0 &&
+        getsockname(s, reinterpret_cast<sockaddr*>(&address), &size) == 0;
+    closesocket(s);
+    check(assigned, "allocate loopback test port");
+    testPort = ntohs(address.sin_port);
+}
+
+void setTestPort(const std::filesystem::path& config) {
+    sqlite3* db = nullptr;
+    check(sqlite3_open_v2(config.u8string().c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK,
+          "open isolated software configuration");
+    const auto sql = "UPDATE settings SET value='" + std::to_string(testPort) + "' WHERE key='listen_port'";
+    const auto rc = sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr);
+    sqlite3_close(db);
+    check(rc == SQLITE_OK, "set isolated listen port");
+}
+
 std::string tcpExchange(const std::string& request) {
     SOCKET socketHandle = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     check(socketHandle != INVALID_SOCKET, "socket");
     sockaddr_in address{};
     address.sin_family = AF_INET;
-    address.sin_port = htons(7777);
+    address.sin_port = htons(testPort);
     inet_pton(AF_INET, "127.0.0.1", &address.sin_addr);
-    check(connect(socketHandle, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0, "connect 7777");
+    check(connect(socketHandle, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0, "connect test port");
     const auto payload = request.back() == '\n' ? request : request + "\n";
     send(socketHandle, payload.data(), static_cast<int>(payload.size()), 0);
     std::string reply;
@@ -50,15 +76,14 @@ bool portOpen() {
     SOCKET socketHandle = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     sockaddr_in address{};
     address.sin_family = AF_INET;
-    address.sin_port = htons(7777);
+    address.sin_port = htons(testPort);
     inet_pton(AF_INET, "127.0.0.1", &address.sin_addr);
     const bool open = connect(socketHandle, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0;
     closesocket(socketHandle);
     return open;
 }
 
-PROCESS_INFORMATION startServer(const std::filesystem::path& work,
-                                const std::filesystem::path& executable = VISUALINSPECTION_EXE) {
+PROCESS_INFORMATION launchServer(const std::filesystem::path& work, const std::filesystem::path& executable) {
     std::filesystem::create_directories(work / "projects");
     std::filesystem::create_directories(work / "logs");
 #ifdef VISUALINSPECTION_VILOG_CONF
@@ -74,6 +99,11 @@ PROCESS_INFORMATION startServer(const std::filesystem::path& work,
     check(CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
                          directory.c_str(), &info, &process) != 0,
           "start server");
+    return process;
+}
+
+PROCESS_INFORMATION startServer(const std::filesystem::path& work, const std::filesystem::path& executable) {
+    auto process = launchServer(work, executable);
     for (int i = 0; i < 100 && !portOpen(); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
@@ -94,17 +124,38 @@ void stopServer(PROCESS_INFORMATION& process) {
 
 void startup() {
 #ifdef _WIN32
-    check(!portOpen(), "V1 port must be free");
+    selectTestPort();
     const auto work = makeWork("vi-service-startup");
-    // Use an isolated deployment so the installed toolbox stays untouched.
+    // Use an isolated deployment so installed software settings stay untouched.
     const std::filesystem::path original = VISUALINSPECTION_EXE;
     const auto executable = work / original.filename();
     std::filesystem::copy_file(original, executable);
     for (const auto& file : std::filesystem::directory_iterator(original.parent_path()))
         if (file.path().extension() == ".dll")
             std::filesystem::copy_file(file.path(), work / file.path().filename());
-    const auto catalog = work / "toolbox.viconf";
-    std::filesystem::copy_file(DEFAULT_TOOLBOX, catalog);
+    const auto catalog = work / "software.viconf";
+    const auto legacy = work / "toolbox.viconf";
+    auto expectStartupFailure = [&] {
+        auto failed = launchServer(work, executable);
+        const auto status = WaitForSingleObject(failed.hProcess, 5000);
+        DWORD code = 0;
+        GetExitCodeProcess(failed.hProcess, &code);
+        if (status != WAIT_OBJECT_0) stopServer(failed);
+        else {
+            CloseHandle(failed.hThread);
+            CloseHandle(failed.hProcess);
+        }
+        check(status == WAIT_OBJECT_0 && code == 1 && !portOpen(), "invalid software config must stop startup");
+    };
+    expectStartupFailure();
+    std::filesystem::copy_file(fixture(work, "UPDATE nodes SET library='Tests/VIPluginProbe.dll' WHERE type_key='probe';"
+                                             "UPDATE settings SET value='legacy-projects' WHERE key='project_directory'"),
+                               legacy);
+    setTestPort(legacy);
+    std::ofstream(catalog) << "invalid";
+    expectStartupFailure();
+    std::filesystem::copy_file(DEFAULT_SOFTWARE_CONFIG, catalog, std::filesystem::copy_options::overwrite_existing);
+    setTestPort(catalog);
     const auto textDll = std::filesystem::path("Tools/System/VIText.dll");
     std::filesystem::create_directories((work / textDll).parent_path());
     std::filesystem::copy_file(original.parent_path() / textDll, work / textDll);
@@ -135,7 +186,7 @@ void startup() {
     SOCKET first = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     sockaddr_in address{};
     address.sin_family = AF_INET;
-    address.sin_port = htons(7777);
+    address.sin_port = htons(testPort);
     inet_pton(AF_INET, "127.0.0.1", &address.sin_addr);
     check(connect(first, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0, "V1 first");
     const auto busy = tcpExchange("{\"v\":1,\"id\":\"s2\",\"cmd\":\"system.ping\",\"params\":{}}");
@@ -145,7 +196,7 @@ void startup() {
     STARTUPINFOW info{};
     info.cb = sizeof(info);
     PROCESS_INFORMATION second{};
-    std::wstring exe = std::filesystem::path(VISUALINSPECTION_EXE).wstring();
+    std::wstring exe = executable.wstring();
     std::wstring cmd = L"\"" + exe + L"\"";
     std::wstring directory = work.wstring();
     check(CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
@@ -163,10 +214,11 @@ void startup() {
     const auto plugin = std::filesystem::path("Tools/Tests/VIPluginProbe.dll");
     std::filesystem::create_directories((work / plugin).parent_path());
     std::filesystem::copy_file(original.parent_path() / plugin, work / plugin);
-    std::filesystem::copy_file(fixture(work, "UPDATE nodes SET library='Tests/VIPluginProbe.dll' WHERE type_key='probe'"),
-                               catalog, std::filesystem::copy_options::overwrite_existing);
+    std::filesystem::rename(catalog, work / "original.viconf");
     auto again = startServer(work, executable);
     try {
+        check(contains(tcpExchange(R"({"v":1,"id":"legacy","cmd":"system.settings","params":{}})"),
+                       "legacy-projects"), "legacy project directory preserved");
         check(contains(tcpExchange(R"({"v":1,"id":"s3","cmd":"system.ping","params":{}})"), "\"pong\":true"), "V1 port reuse");
         check(contains(tcpExchange(R"({"v":1,"id":"p0","cmd":"node.types","params":{}})"), "probe"), "plugin catalog");
         check(contains(tcpExchange(R"({"v":1,"id":"p1","cmd":"project.create","params":{"name":"demo"}})"), "\"ok\":true"), "plugin project");
@@ -179,6 +231,17 @@ void startup() {
         throw;
     }
     stopServer(again);
+    std::filesystem::rename(legacy, work / "legacy.viconf");
+    std::filesystem::rename(work / "original.viconf", catalog);
+    auto fresh = startServer(work, executable);
+    try {
+        check(contains(tcpExchange(R"({"v":1,"id":"fresh","cmd":"node.types","params":{}})"),
+                       "System.Text"), "software.viconf only");
+    } catch (...) {
+        stopServer(fresh);
+        throw;
+    }
+    stopServer(fresh);
     std::filesystem::remove_all(work);
 #endif
 }
@@ -208,6 +271,11 @@ void runtime() {
     check(contains(call(protocol, R"({"v":1,"id":"m1","cmd":"project.metadata.set","params":{"projectId":"1","key":"author","value":{"text":"qa"}}})"),
                    "\"ok\":true"),
           "V4 metadata text");
+    const auto detail = call(protocol, R"({"v":1,"id":"uid","cmd":"project.current","params":{}})");
+    check(contains(detail, "\"projectUid\":\"") && contains(detail, "\"author\":\"qa\"") &&
+          contains(detail, "\"updatedAt\":null") && contains(detail, "\"createdAt\":\""), "v7 details");
+    check(contains(call(protocol, R"({"v":1,"id":"reserved","cmd":"project.metadata.set","params":{"projectId":"1","key":"password_hash","value":{"text":"invalid"}}})"),
+                   "\"ok\":false"), "Reserved metadata");
     check(contains(call(protocol, R"({"v":1,"id":"m2","cmd":"project.metadata.set","params":{"projectId":"1","key":"preview","value":{"base64":"AQI="}}})"),
                    "\"ok\":true"),
           "V4 metadata binary");
@@ -224,6 +292,14 @@ void runtime() {
     check(contains(call(protocol, R"({"v":1,"id":"p7","cmd":"project.close","params":{"projectId":"2","discardUnsavedChanges":true}})"),
                    "\"ok\":true"),
           "V4 close unsaved");
+    std::filesystem::copy_file(work / "projects/cap.vipro", work / "projects/copy.vipro");
+    check(contains(call(protocol, R"({"v":1,"id":"copy","cmd":"project.open","params":{"path":"copy.vipro"}})"),
+                   "\"uidConflict\":true"), "External copy conflict");
+    const auto listing = call(protocol, R"({"v":1,"id":"copies","cmd":"project.list","params":{}})");
+    check(contains(listing, "\"path\":\"cap.vipro\"") && contains(listing, "\"path\":\"copy.vipro\""),
+          "Same-name files have distinct paths");
+    check(contains(call(protocol, R"({"v":1,"id":"closeCopy","cmd":"project.close","params":{"projectId":"3"}})"),
+                   "\"ok\":true"), "Close external copy");
 
     check(contains(call(protocol, R"({"v":1,"id":"t1","cmd":"task.create","params":{"projectId":"1","taskId":"inspect"}})"), "\"ok\":true"),
           "V5 task");

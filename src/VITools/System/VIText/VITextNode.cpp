@@ -34,7 +34,7 @@ fs::path resolve(const std::string& name, const std::string& directory) {
     }
     path = path.lexically_normal();
     if (!_wcsicmp(path.extension().c_str(), L".vipro") || !_wcsicmp(path.extension().c_str(), L".viconf"))
-        throw Failure(1002, "Cannot write text into a project or toolbox database");
+        throw Failure(1002, "Cannot write text into a project or software configuration database");
     return path;
 }
 

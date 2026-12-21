@@ -10,6 +10,9 @@
 #include <string_view>
 
 namespace vi::core::detail {
+std::string newProjectUid();
+std::string utcNow();
+void validateMetadataKey(std::string_view key);
 void validateProjectName(std::string_view name);
 VIProjectSnapshot readProject(const std::filesystem::path& path);
 void writeProject(const std::filesystem::path& path, const VIProjectSnapshot& snapshot,

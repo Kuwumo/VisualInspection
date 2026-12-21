@@ -21,7 +21,7 @@
 
 ### 1.2 启动和退出
 
-1. 启用 VICore 时从可执行文件目录加载 toolbox.viconf，失败则退出。监听端口、工程目录及日志设置来自工具箱。本文使用默认配置。未构建 VILog 或 log_enabled 为 0 时，log.* 返回 NOT_SUPPORTED。
+1. 启用 VICore 时从可执行文件目录加载 software.viconf，仅在新文件不存在时尝试 toolbox.viconf。监听端口、工程目录及日志设置来自[软件配置](SW-003-软件配置.md)。本文使用默认配置。未构建 VILog 或 log_enabled 为 0 时，log.* 返回 NOT_SUPPORTED。
 2. 向 VICore 注入日志后创建协议类。工具箱 v2 中指定 DLL 的类型由 [SW-005](SW-005-工具箱动态库插件管理.md) 加载器按需解析。其他类型沿用宿主注册工厂。默认工具箱未预装算法，允许空目录启动。
 3. 初始化网络并独占绑定端口，开始接收请求。已启用的日志初始化失败、工厂注册失败或端口占用时，报告具体原因，逆序清理并以非零状态退出，不静默改端口。
 4. 本机退出信号触发停止接入、拒绝新请求、取消等待、协作停止并回收执行器。退出不自动覆盖工程文件；对未保存工程给出本地告警，客户端应先保存。关闭连接、销毁工程及节点后，销毁日志实例以排空异步消息，最后卸载节点 DLL。日志队列可能仍引用 DLL 中的 `__FILE__`，启动失败回滚也须遵守此顺序。
@@ -79,19 +79,21 @@
 
 ### 4.1 新建、打开、查询和切换
 
+projectUid 为持久 UUID，projectId 为当前会话句柄。工程允许同名。不同路径的已打开工程具有相同 UUID 时，uidConflict 为 true。另存到新路径后使用响应中的最新 UUID。作者和备注沿用 metadata 接口，仅接受文本。安全预留列非空时返回 UNSUPPORTED_PROJECT_SECURITY。
+
 新建或打开成功即激活，不关闭旧工程。打开同一文件时切换到已加载实例，不从磁盘重新加载；打开失败保留原工程。`project.list` 仅列出已打开工程，按运行时 ID 升序，不扫描目录。`project.current` 在无工程时返回 `project:null`；未保存过的工程 `path:null`。
 
 ```jsonl
 {"v":1,"id":"p1","cmd":"project.create","params":{"name":"瓶盖检测"}}
-{"v":1,"id":"p1","ok":true,"result":{"projectId":"1"}}
+{"v":1,"id":"p1","ok":true,"result":{"projectId":"1","projectUid":"63d3f86b-00fd-4d00-b39f-07ca7c454bed","uidConflict":false}}
 {"v":1,"id":"p2","cmd":"project.open","params":{"path":"line1/cap.vipro"}}
-{"v":1,"id":"p2","ok":true,"result":{"projectId":"2"}}
+{"v":1,"id":"p2","ok":true,"result":{"projectId":"2","projectUid":"14397e57-bacb-4377-86e7-938b784ad2bd","uidConflict":false}}
 {"v":1,"id":"p3","cmd":"project.list","params":{}}
-{"v":1,"id":"p3","ok":true,"result":{"currentProjectId":"2","projects":[{"projectId":"1","name":"瓶盖检测"},{"projectId":"2","name":"一号线"}]}}
+{"v":1,"id":"p3","ok":true,"result":{"currentProjectId":"2","projects":[{"projectId":"1","name":"瓶盖检测","projectUid":"63d3f86b-00fd-4d00-b39f-07ca7c454bed","uidConflict":false,"path":null},{"projectId":"2","name":"一号线","projectUid":"14397e57-bacb-4377-86e7-938b784ad2bd","uidConflict":false,"path":"line1/cap.vipro"}]}}
 {"v":1,"id":"p4","cmd":"project.current","params":{}}
-{"v":1,"id":"p4","ok":true,"result":{"project":{"projectId":"1","name":"瓶盖检测","path":null,"dirty":true,"running":false,"taskCount":0}}}
-{"v":1,"id":"p5","cmd":"project.switch","params":{"projectId":"2"}}
-{"v":1,"id":"p5","ok":true,"result":{"projectId":"2"}}
+{"v":1,"id":"p4","ok":true,"result":{"project":{"projectId":"2","name":"一号线","path":"line1/cap.vipro","dirty":false,"running":false,"taskCount":0,"projectUid":"14397e57-bacb-4377-86e7-938b784ad2bd","uidConflict":false,"author":null,"remarks":null,"createdAt":null,"updatedAt":"2026-12-21T08:30:00.000Z"}}}
+{"v":1,"id":"p5","cmd":"project.switch","params":{"projectId":"1"}}
+{"v":1,"id":"p5","ok":true,"result":{"projectId":"1"}}
 ```
 
 `dirty` 表示是否存在未保存的持久化修改。执行期间不读取正在变化的变量，`project.current` 返回 `running:true, dirty:null`，结束后重新计算。
@@ -102,11 +104,11 @@
 {"v":1,"id":"p6","cmd":"project.rename","params":{"projectId":"1","name":"瓶盖复检"}}
 {"v":1,"id":"p6","ok":true,"result":{}}
 {"v":1,"id":"p7","cmd":"project.saveAs","params":{"projectId":"1","path":"cap.vipro","overwrite":false}}
-{"v":1,"id":"p7","ok":true,"result":{"path":"cap.vipro","dirty":false}}
+{"v":1,"id":"p7","ok":true,"result":{"path":"cap.vipro","dirty":false,"projectId":"1","projectUid":"63d3f86b-00fd-4d00-b39f-07ca7c454bed","uidConflict":false}}
 {"v":1,"id":"p8","cmd":"project.save","params":{"projectId":"1"}}
-{"v":1,"id":"p8","ok":true,"result":{"path":"cap.vipro","dirty":false}}
+{"v":1,"id":"p8","ok":true,"result":{"path":"cap.vipro","dirty":false,"projectId":"1","projectUid":"63d3f86b-00fd-4d00-b39f-07ca7c454bed","uidConflict":false}}
 {"v":1,"id":"p9","cmd":"project.close","params":{"projectId":"1","discardUnsavedChanges":false}}
-{"v":1,"id":"p9","ok":true,"result":{"currentProjectId":null}}
+{"v":1,"id":"p9","ok":true,"result":{"currentProjectId":"2"}}
 ```
 
 首次保存用 `saveAs`；无路径时 `save` 报 `PATH_REQUIRED`。`overwrite` 可省略，默认 `false`，目标存在报 `ALREADY_EXISTS`。即使为 `true` 也不覆盖其他已打开工程或不兼容文件。保存失败不切换路径、不清除修改标记。`discardUnsavedChanges` 可省略，默认 `false`，有修改时拒绝关闭；设为 `true` 明确放弃。关闭后激活剩余最大 ID 的工程，无剩余则为 `null`。关闭不删除文件。

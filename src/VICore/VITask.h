@@ -20,7 +20,7 @@ class VILogger;
 #include <vector>
 
 namespace vi::core {
-namespace detail { struct VIToolbox; }
+namespace detail { struct VISoftwareConfig; }
 struct VIProjectTask;
 
 // 任务独占节点和默认变量。由一个控制线程配置和启动，可从其他线程停止、等待或查询运行状态。
@@ -33,7 +33,7 @@ public:
         DestroyNode destroy = nullptr;
         std::string library;
         std::string error;
-        const detail::VIToolbox* toolbox = nullptr;
+        const detail::VISoftwareConfig* software = nullptr;
     };
     using Factories = std::map<std::string, Factory>;
 
@@ -48,7 +48,7 @@ public:
     // 返回的引用在删除节点或销毁任务前有效。配置、读取节点数据时任务应空闲。
     // 保存工程时 typeKey 必填。ID 和类型键固定，改显示名请调用 renameNode。
     const VINode& createNode(VINodeArgs args, CreateNode create, DestroyNode destroy,
-                             std::string typeKey = {}, const detail::VIToolbox* toolbox = nullptr);
+                             std::string typeKey = {}, const detail::VISoftwareConfig* software = nullptr);
     void removeNode(std::string_view id);
     void renameNode(std::string_view id, std::string name);
     // index 为移动后的下标，从 0 开始。缺失工厂的节点也计入顺序和数量。

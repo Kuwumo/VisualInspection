@@ -93,6 +93,58 @@ void multipleFiles() {
     check(manager.currentProject()->tasks.at(0).id == "unsaved", "Save targeted current file");
 }
 
+void identityAndMigration() {
+    TestFile a, b;
+    VIProjectManager manager;
+    manager.createProject("同名");
+    const auto original = manager.currentProject()->identity;
+    check(original.createdAt && !original.updatedAt, "Initial timestamps");
+    manager.saveProject(a.path);
+    check(manager.currentProject()->identity.uid == original.uid, "First save");
+    manager.createProject("同名");
+    check(manager.currentProject()->identity.uid != original.uid, "Independent same-name projects");
+    manager.closeProject(true);
+    manager.saveProject(b.path);
+    const auto copy = manager.currentProject()->identity;
+    check(copy.uid != original.uid && copy.createdAt == copy.updatedAt, "Save As identity");
+    manager.openProject(a.path);
+    check(manager.currentProject()->identity.uid == original.uid, "Preserve source");
+    manager.closeProject();
+    sql(a.path, "INSERT INTO project_metadata VALUES('name','legacy'),('author','张三'),"
+                "('remarks','one'||char(10)||'two'),('description',X'00FF');"
+                "DROP TABLE project; ALTER TABLE project_metadata RENAME TO project;"
+                "PRAGMA user_version=6; CREATE TRIGGER stop BEFORE INSERT ON tasks "
+                "BEGIN SELECT RAISE(ABORT,'rollback'); END;");
+    manager.openProject(a.path);
+    const auto candidate = manager.currentProject()->identity;
+    check(!candidate.createdAt && !candidate.updatedAt, "No invented legacy times");
+    manager.requireProject().createTask("t");
+    reject([&] { manager.saveProject(); });
+    check(manager.hasUnsavedChanges() && !manager.currentProject()->identity.updatedAt &&
+          manager.currentProject()->identity.uid == candidate.uid, "Migration rollback");
+    sql(a.path, "SELECT user_version=6 FROM pragma_user_version;"
+                "SELECT value='legacy' FROM project WHERE key='name'; DROP TRIGGER stop;");
+    manager.saveProject();
+    manager.closeProject();
+    manager.openProject(a.path);
+    check(manager.currentProject()->identity.uid == candidate.uid, "Stable migrated identity");
+    sql(a.path, "SELECT user_version=7 FROM pragma_user_version;"
+                "SELECT author='张三' AND remarks='one'||char(10)||'two' AND created_at IS NULL "
+                "AND updated_at IS NOT NULL AND password_hash IS NULL AND permissions IS NULL FROM project;"
+                "SELECT count(*)=1 FROM project_metadata WHERE key='description' AND value=X'00FF';");
+    for (auto key : {"passwordHash", "permissions", "project_id", "projectUid", "createdAt", "updated_at"})
+        reject([&] { manager.requireProject().setMetadata(key, std::string("invalid")); });
+    reject([&] { manager.requireProject().setMetadata("author", VIBytes{}); });
+    sql(a.path, "UPDATE project SET permissions='unsupported';");
+    reject([&] { manager.saveProject(); });
+    manager.closeProject();
+    reject([&] { manager.openProject(a.path); });
+    sql(a.path, "UPDATE project SET permissions=NULL,updated_at='2026-02-29T12:00:00.000Z';");
+    reject([&] { manager.openProject(a.path); });
+    sql(a.path, "UPDATE project SET updated_at='2026-02-28T12:00:00.000Z',project_id=lower(hex(zeroblob(18)));");
+    reject([&] { manager.openProject(a.path); });
+}
+
 void metadata() {
     TestFile source, target;
     VIProjectManager manager;
@@ -107,11 +159,11 @@ void metadata() {
     reject([&] { project.removeMetadata("name"); });
     manager.saveProject(source.path);
     sql(source.path,
-        "SELECT user_version=6 FROM pragma_user_version;"
+        "SELECT user_version=7 FROM pragma_user_version;"
         "SELECT application_id=0x56495052 FROM pragma_application_id;"
         "SELECT count(*)=4 FROM sqlite_master WHERE type='table' AND "
         "name IN ('project','tasks','task_nodes','variables');"
-        "INSERT INTO project VALUES('unknown',X'00FF');");
+        "INSERT INTO project_metadata VALUES('unknown',X'00FF');");
     project.rename("Updated");
     manager.saveProject();
     manager.closeProject();
@@ -124,11 +176,11 @@ void metadata() {
     manager.requireProject().removeMetadata("author");
     check(manager.hasUnsavedChanges(), "Metadata delete must mark dirty");
     manager.saveProject();
-    sql(source.path, "SELECT count(*)=0 FROM project WHERE key='author';");
+    sql(source.path, "SELECT author IS NULL FROM project;");
     manager.saveProject(target.path);
     sql(target.path,
-        "SELECT count(*)=0 FROM project WHERE key='target-only';"
-        "SELECT count(*)=1 FROM project WHERE key='unknown' AND value=X'00FF';");
+        "SELECT count(*)=0 FROM project_metadata WHERE key='target-only';"
+        "SELECT count(*)=1 FROM project_metadata WHERE key='unknown' AND value=X'00FF';");
 }
 
 void roundTrip() {
@@ -255,22 +307,22 @@ void invalidFilesAndRollback() {
     reject([&] { manager.saveProject(); });
     check(manager.hasUnsavedChanges(), "Preserve dirty flag on rollback");
     sql(source.path,
-        "SELECT count(*)=1 FROM project WHERE key='name' AND value='Original';"
+        "SELECT count(*)=1 FROM project WHERE name='Original';"
         "SELECT count(*)=1 FROM tasks; SELECT count(*)=1 FROM variables; DROP TRIGGER fail;");
     manager.saveProject();
     manager.createProject("Other");
     manager.switchProject(current);
     manager.closeProject();
     const auto active = manager.currentProjectId();
-    sql(source.path, "UPDATE project SET value=CAST(X'FF' AS TEXT) WHERE key='author';");
+    sql(source.path, "UPDATE project SET author=CAST(X'FF' AS TEXT);");
     reject([&] { manager.openProject(source.path); });
-    sql(source.path, "DELETE FROM project WHERE key='author';");
+    sql(source.path, "UPDATE project SET author=NULL;");
     sql(source.path, "UPDATE variables SET value=128;");
     reject([&] { manager.openProject(source.path); });
     sql(source.path, "UPDATE variables SET category=2,type_id=100,value=X'00';");
     reject([&] { manager.openProject(source.path); });
     sql(source.path, "UPDATE variables SET category=1,type_id=1,value=1;"
-                     "DELETE FROM project WHERE key='name';");
+                     "DELETE FROM project;");
     reject([&] { manager.openProject(source.path); });
     check(manager.currentProjectId() == active && manager.projectIds().size() == 1,
           "Bad data must not switch the active project");
@@ -323,6 +375,7 @@ void runtimeWrites() {
 
 int main() {
     try {
+        identityAndMigration();
         metadata();
         roundTrip();
         variables();

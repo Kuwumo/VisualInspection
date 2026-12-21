@@ -2,7 +2,7 @@
 // 修改时间：2026-12-18
 
 #include "VICore.h"
-#include "VIToolbox.h"
+#include "VISoftwareConfig.h"
 #include "VIPluginManager.h"
 #include "VIBase/VIJson.h"
 #include "VIBase/VIBaseLog.h"
@@ -205,6 +205,9 @@ VIVariableManager::Value toManagerValue(const VIValue& value) {
 
 VIError mapException(const std::exception& error) {
     const std::string text = error.what();
+    if (text == "Unsupported project security settings") {
+        return {"UNSUPPORTED_PROJECT_SECURITY", "当前版本不支持此工程的安全设置", {}};
+    }
     if (text.find("No current project") != std::string::npos) {
         return {"NO_PROJECT", "当前没有打开的工程", {}};
     }
@@ -256,17 +259,20 @@ struct VICore::Impl {
     }
 
     vi::log::VILogger* logger = nullptr;
-    std::optional<detail::VIToolbox> toolbox;
+    std::optional<detail::VISoftwareConfig> software;
+    const detail::VISoftwareConfig& requireSoftwareConfig() const {
+        if (!software) fail("TOOLBOX_REQUIRED", "尚未加载软件配置");
+        return *software;
+    }
     const detail::VIToolbox& requireToolbox() const {
-        if (!toolbox) fail("TOOLBOX_REQUIRED", "尚未加载工具箱");
-        return *toolbox;
+        return requireSoftwareConfig().toolbox;
     }
     // Members are destroyed in reverse order. All tasks must die before their DLLs.
     detail::VIPluginManager plugins;
     VIProjectManager manager;
     VITask::Factory resolve(const std::string& key) {
-        if (!toolbox || !toolbox->sources.count(key)) return {nullptr, nullptr, {}, "Unknown type"};
-        const auto& source = toolbox->sources.at(key);
+        if (!software || !software->toolbox.sources.count(key)) return {nullptr, nullptr, {}, "Unknown type"};
+        const auto& source = software->toolbox.sources.at(key);
         if (!source.enabled) return {nullptr, nullptr, {}, "Disabled tool"};
         if (source.library.empty()) {
             const auto& factories = manager.factories();
@@ -472,8 +478,8 @@ void VICore::setLogger(vi::log::VILogger* logger) noexcept {
 }
 
 void VICore::registerNodeType(std::string typeKey, VINode* (*create)(), void (*destroy)(VINode*)) {
-    if (impl_->toolbox && impl_->toolbox->sources.count(typeKey) &&
-        !impl_->toolbox->sources.at(typeKey).library.empty())
+    if (impl_->software && impl_->software->toolbox.sources.count(typeKey) &&
+        !impl_->software->toolbox.sources.at(typeKey).library.empty())
         fail("INVALID_PARAMS", "节点类型已指定插件", {{"typeKey", typeKey}});
     try {
         impl_->manager.registerNodeType(std::move(typeKey), create, destroy);
@@ -483,15 +489,19 @@ void VICore::registerNodeType(std::string typeKey, VINode* (*create)(), void (*d
 }
 
 void VICore::loadToolbox(const std::filesystem::path& path) {
-    if (impl_->toolbox) fail("TOOLBOX_INVALID", "工具箱已加载");
+    loadSoftwareConfig(path);
+}
+
+void VICore::loadSoftwareConfig(const std::filesystem::path& path) {
+    if (impl_->software) fail("TOOLBOX_INVALID", "软件配置已加载");
     try {
-        auto box = detail::readToolbox(path, version());
-        for (const auto& [key, source] : box.sources)
+        auto config = detail::readSoftwareConfig(path, version());
+        for (const auto& [key, source] : config.toolbox.sources)
             if (!source.library.empty() && impl_->manager.factories().count(key))
                 throw std::runtime_error("Plugin conflicts with host factory: " + key);
-        impl_->toolbox.emplace(std::move(box));
+        impl_->software.emplace(std::move(config));
     } catch (const detail::VersionMismatch& e) {
-        fail("TOOLBOX_VERSION_MISMATCH", e.what());
+        fail("TOOLBOX_VERSION_MISMATCH", path.u8string() + ": " + e.what());
     } catch (const std::exception& e) {
         fail("TOOLBOX_INVALID", path.u8string() + ": " + e.what());
     }
@@ -499,10 +509,11 @@ void VICore::loadToolbox(const std::filesystem::path& path) {
 
 std::vector<VINodeGroupView> VICore::nodeTypes() const {
     std::vector<VINodeGroupView> result;
-    for (const auto& group : impl_->requireToolbox().groups) {
+    const auto& toolbox = impl_->requireToolbox();
+    for (const auto& group : toolbox.groups) {
         VINodeGroupView available{group.groupId, group.name, {}};
         for (const auto& node : group.types) {
-            const auto& source = impl_->toolbox->sources.at(node.typeKey);
+            const auto& source = toolbox.sources.at(node.typeKey);
             if (source.enabled && (!source.library.empty() || impl_->manager.factories().count(node.typeKey)))
                 available.types.push_back(node);
         }
@@ -512,11 +523,11 @@ std::vector<VINodeGroupView> VICore::nodeTypes() const {
 }
 
 std::vector<VIVariableTypeView> VICore::variableTypes() const {
-    return impl_->requireToolbox().variables;
+    return impl_->requireSoftwareConfig().variables;
 }
 
-VIToolboxSettings VICore::settings() const {
-    return impl_->requireToolbox().settings;
+VISoftwareSettings VICore::settings() const {
+    return impl_->requireSoftwareConfig().settings;
 }
 
 VISystemStatus VICore::status() const {
@@ -554,7 +565,7 @@ std::uint64_t VICore::openProject(const std::filesystem::path& path) {
     try {
         impl_->manager.openProject(path, [this](const auto& key) {
             auto factory = impl_->resolve(key);
-            if (impl_->toolbox) factory.toolbox = &*impl_->toolbox;
+            if (impl_->software) factory.software = &*impl_->software;
             return factory;
         });
     } catch (const std::exception& error) {
@@ -573,7 +584,13 @@ std::vector<VIProjectSummary> VICore::listProjects() const {
     std::vector<VIProjectSummary> result;
     for (auto id : impl_->manager.projectIds()) {
         const auto* project = impl_->manager.project(id);
-        result.push_back({id, project ? project->name : std::string{}});
+        VIProjectSummary summary{id, project->name, project->identity.uid};
+        const auto& path = impl_->manager.path(id);
+        if (!path.empty()) summary.path = path.generic_u8string();
+        for (auto& other : result) {
+            if (other.projectUid == summary.projectUid) other.uidConflict = summary.uidConflict = true;
+        }
+        result.push_back(std::move(summary));
     }
     return result;
 }
@@ -588,9 +605,19 @@ std::optional<VIProjectView> VICore::currentProject() const {
     VIProjectView view;
     view.projectId = id;
     view.name = project->name;
+    view.projectUid = project->identity.uid;
+    view.createdAt = project->identity.createdAt;
+    view.updatedAt = project->identity.updatedAt;
+    for (auto other : impl_->manager.projectIds()) {
+        if (other != id && impl_->manager.project(other)->identity.uid == view.projectUid)
+            view.uidConflict = true;
+    }
+    const auto& info = project->metadata;
+    if (info.count("author")) view.author = std::get<std::string>(info.at("author"));
+    if (info.count("remarks")) view.remarks = std::get<std::string>(info.at("remarks"));
     const auto& path = impl_->manager.currentPath();
     if (!path.empty()) {
-        view.path = path.generic_string();
+        view.path = path.generic_u8string();
     }
     view.running = impl_->active() || impl_->manager.requireProject().isRunning();
     if (!view.running) {
@@ -622,7 +649,7 @@ std::string VICore::saveProject(std::uint64_t projectId) {
         throw VIFault(std::move(mapped));
     }
     logAt(impl_->logger, 1, "已保存工程");
-    return impl_->manager.currentPath().generic_string();
+    return impl_->manager.currentPath().generic_u8string();
 }
 
 std::string VICore::saveProjectAs(std::uint64_t projectId, const std::filesystem::path& path, bool overwrite) {
@@ -636,7 +663,7 @@ std::string VICore::saveProjectAs(std::uint64_t projectId, const std::filesystem
         throw VIFault(mapException(error));
     }
     logAt(impl_->logger, 1, "已另存工程");
-    return impl_->manager.currentPath().generic_string();
+    return impl_->manager.currentPath().generic_u8string();
 }
 
 std::optional<std::uint64_t> VICore::closeProject(std::uint64_t projectId, bool discardUnsavedChanges) {
@@ -692,7 +719,12 @@ void VICore::setMetadata(std::uint64_t projectId, std::string key, VIMetadataVal
 }
 
 void VICore::removeMetadata(std::uint64_t projectId, const std::string& key) {
-    impl_->requireProject(projectId, true).removeMetadata(key);
+    auto& project = impl_->requireProject(projectId, true);
+    try {
+        project.removeMetadata(key);
+    } catch (const std::exception& error) {
+        throw VIFault(mapException(error));
+    }
 }
 
 void VICore::createTask(std::uint64_t projectId, std::string taskId) {
@@ -822,7 +854,7 @@ std::string VICore::createNode(std::uint64_t projectId, const std::string& taskI
         });
     }
     try {
-        project.task(taskId).createNode(std::move(args), factory.create, factory.destroy, typeKey, &impl_->requireToolbox());
+        project.task(taskId).createNode(std::move(args), factory.create, factory.destroy, typeKey, &impl_->requireSoftwareConfig());
         return stateName(project.task(taskId).nodeView(nodeId).state);
     } catch (const VIFault&) {
         throw;
@@ -995,7 +1027,7 @@ void VICore::setNodeConfig(std::uint64_t projectId, const std::string& taskId, c
 
 void VICore::bindNode(std::uint64_t projectId, const std::string& taskId, const std::string& nodeId,
                       const std::string& direction, std::size_t slot, VIVariableScope scope, std::uint64_t variableId) {
-    const auto& box = impl_->requireToolbox();
+    const auto& software = impl_->requireSoftwareConfig();
     auto& project = impl_->requireProject(projectId, true);
     auto* variable = impl_->variables(project, scope).find(variableId);
     if (!variable) {
@@ -1003,10 +1035,10 @@ void VICore::bindNode(std::uint64_t projectId, const std::string& taskId, const 
     }
     try {
         const auto view = project.task(taskId).nodeView(nodeId);
-        const auto* definition = box.find(view.typeKey);
+        const auto* definition = software.toolbox.find(view.typeKey);
         if (!definition) fail("MISSING_FACTORY", "工具箱未声明该节点");
         if (direction != "input" && direction != "output") fail("INVALID_PARAMS", "绑定方向无效");
-        if (!box.accepts(view.typeKey, direction == "input", slot, variable->type(), view.legacyInputs)) {
+        if (!software.accepts(view.typeKey, direction == "input", slot, variable->type(), view.legacyInputs)) {
             fail("INVALID_BINDING", "槽位未定义或变量类型不匹配");
         }
         if (direction == "input") {
@@ -1072,7 +1104,7 @@ std::vector<VIBindingView> VICore::bindings(std::uint64_t projectId, const std::
 
 std::uint64_t VICore::createVariable(std::uint64_t projectId, VIVariableScope scope, std::string name,
                                      VITypeId type, VIValue value, bool temporary) {
-    if (!impl_->requireToolbox().find(type)) fail("INVALID_PARAMS", "工具箱不支持该变量类型");
+    if (!impl_->requireSoftwareConfig().find(type)) fail("INVALID_PARAMS", "软件配置不支持该变量类型");
     auto& project = impl_->requireProject(projectId, true);
     value.type = type;
     try {

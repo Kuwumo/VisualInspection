@@ -49,6 +49,9 @@ struct VIToolboxSettings {
     std::string logConfig;
 };
 
+// Preserve the exported settings() return type for existing C++ clients.
+using VISoftwareSettings = VIToolboxSettings;
+
 struct VIError {
     std::string code;
     std::string message;
@@ -93,12 +96,13 @@ struct VIInputView {
 struct VIProjectSummary {
     std::uint64_t projectId = 0;
     std::string name;
+    std::string projectUid;
+    std::optional<std::string> path;
+    bool uidConflict = false;
 };
 
-struct VIProjectView {
-    std::uint64_t projectId = 0;
-    std::string name;
-    std::optional<std::string> path;
+struct VIProjectView : VIProjectSummary {
+    std::optional<std::string> author, remarks, createdAt, updatedAt;
     std::optional<bool> dirty;
     bool running = false;
     std::size_t taskCount = 0;

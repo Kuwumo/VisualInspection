@@ -1,4 +1,5 @@
 
+-- Software settings, shared variable types and the toolbox (VICF v2).
 PRAGMA foreign_keys = ON;
 BEGIN IMMEDIATE;
 

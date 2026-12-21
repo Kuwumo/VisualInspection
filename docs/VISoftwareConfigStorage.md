@@ -1,17 +1,17 @@
-# .viconf 工具箱存储表设计
+# .viconf 软件配置存储表设计
 
-**SQLite · 格式版本 v1 · [SW-003 本地工具箱](features/SW-003-本地工具箱.md)**
+**SQLite · 当前格式 VICF v2，兼容 v1 · [SW-003 软件配置](features/SW-003-软件配置.md)**
 
-一个工具箱对应一个 `.viconf` 文件，使用四张业务表保存节点分组、节点类型、变量类型和系统设置。文件随 Runtime 安装，放在可执行文件所在目录，默认文件名为 `toolbox.viconf`。运行时只读打开，不改写该文件。
+每套 Runtime 使用一个只读 SQLite 配置文件，默认名为 `software.viconf`。软件配置包含系统设置、变量类型目录和工具箱。只有下表前两张表属于工具箱。
 
 | 表 | 每行表示 | 唯一标识 | 顺序 |
 | --- | --- | --- | --- |
 | `node_groups` | 工具箱中的一个一层分组 | `id` | 按 `position` 升序 |
 | `nodes` | 一种可声明的节点类型 | `type_key` | 在所属分组内按 `position` 升序 |
-| `variable_types` | 一种本工具箱允许的变量类型 | `type_id` | 按 `type_id` 升序 |
+| `variable_types` | 一种软件支持的变量类型，供工程变量、任务变量和工具槽位共用 | `type_id` | 按 `type_id` 升序 |
 | `settings` | 一项系统设置 | `key` | 无 |
 
-工具箱可以没有分组，也可以没有节点。有节点时必须有对应分组。变量类型表和系统设置表不得为空。节点的输入、输出定义写在该节点行内，不另建槽位表。分组只有一层，不支持子分组。
+系统设置与变量类型独立于工具箱。工具箱可以没有分组或节点，变量类型表和系统设置表不得为空。节点引用一层分组，输入、输出定义写在节点行内。工程实例值和绑定见[工程存储设计](VIProjectStorage.md)。本次调整不增加表，也不改变现有数据库标识和列名。
 
 ## 1. 设计选择
 
@@ -239,7 +239,7 @@ COMMIT;
 
 SQL 检查非空、存储类型、类型编号与名称匹配、分组外键和组内节点序号唯一。应用还需检查 JSON 结构、槽位范围、类型引用、必填设置键和 Runtime 版本。`0x56494346` 对应 ASCII `VICF`。
 
-默认安装库包含 System 分组和 System.Text 工具。实际生成脚本见 [toolbox.sql.in](../src/VICore/toolbox.sql.in)。下文为独立的建库示例。
+默认安装库包含 System 分组和 System.Text 工具。实际生成脚本见 [software.sql.in](../src/VICore/software.sql.in)。下文为独立的建库示例。
 
 ## 4. 示例与读取结果
 
@@ -291,7 +291,7 @@ ORDER BY key;
 
 ## 5. 工具箱读取
 
-**文件位置。** 默认路径是可执行文件所在目录下的 `toolbox.viconf`。调用方也可以向 VICore 传入其他 `.viconf` 路径。扩展名必须为 `.viconf`。
+**文件位置。** 宿主先查找程序旁的 `software.viconf`，仅在文件不存在时选用同目录的 `toolbox.viconf`。调用方显式传入 `VICore::loadSoftwareConfig(path)` 或兼容入口 `loadToolbox(path)` 时只读取指定的 `.viconf`，不会自动回退。
 
 **文件校验。** 只读打开 SQLite 文件，检查 `application_id = 0x56494346`（VICF）和结构版本 `user_version`。支持 1 和 2。v1 仍按原六列读取，默认启用并使用宿主工厂，不原地迁移。两版都要求 runtime_version 与运行时一致。
 

@@ -19,7 +19,26 @@ int main() try {
     VICore core;
     expect("TOOLBOX_REQUIRED", [&] { core.nodeTypes(); });
     expect("TOOLBOX_INVALID", [&] { core.loadToolbox(work / "missing.viconf"); });
-    std::filesystem::copy_file(DEFAULT_TOOLBOX, work / "bad.db");
+    std::filesystem::copy_file(DEFAULT_SOFTWARE_CONFIG, work / "bad.db");
+    {
+        VICore software;
+        auto empty = fixture(work, "DELETE FROM nodes; DELETE FROM node_groups;"
+                                   "UPDATE settings SET value='custom' WHERE key='project_directory'");
+        expect("TOOLBOX_INVALID", [&] { software.loadSoftwareConfig(work / "absent.viconf"); });
+        software.loadSoftwareConfig(empty);
+        expect("TOOLBOX_INVALID", [&] { software.loadToolbox(empty); });
+        VIToolboxSettings oldSettings = software.settings();
+        check(oldSettings.projectDirectory == "custom" && software.nodeTypes().empty() &&
+              software.variableTypes().size() == 17, "settings and types independent from toolbox");
+        auto project = software.createProject("empty");
+        check(software.createVariable(project, {}, "width", VITypeId::Double, {}, false) == 1,
+              "project variables without tools");
+        VICore legacy;
+        legacy.loadToolbox(empty);
+        expect("TOOLBOX_INVALID", [&] { legacy.loadSoftwareConfig(empty); });
+        check(legacy.settings().projectDirectory == oldSettings.projectDirectory &&
+              legacy.variableTypes().size() == software.variableTypes().size(), "compatibility entry point");
+    }
     expect("TOOLBOX_INVALID", [&] { core.loadToolbox(work / "bad.db"); });
     for (auto sql : {
         "PRAGMA application_id=0", "PRAGMA user_version=3", "DROP TABLE nodes", "ALTER TABLE nodes ADD COLUMN unexpected TEXT",
@@ -48,7 +67,7 @@ int main() try {
                               "UPDATE settings SET value='0' WHERE key='log_enabled'");
     core.loadToolbox(path);
     std::filesystem::remove(path);
-    expect("TOOLBOX_INVALID", [&] { core.loadToolbox(DEFAULT_TOOLBOX); });
+    expect("TOOLBOX_INVALID", [&] { core.loadToolbox(DEFAULT_SOFTWARE_CONFIG); });
     check(core.nodeTypes().empty() && core.variableTypes().size() == 16, "snapshot");
     check(core.settings().projectDirectory == "custom" && !core.settings().logEnabled, "settings");
     core.registerNodeType("probe", createProbe, destroyProbe);
@@ -67,7 +86,7 @@ int main() try {
     core.saveProjectAs(id, project, false);
     VICore reopened;
     reopened.registerNodeType("probe", createProbe, destroyProbe);
-    reopened.loadToolbox(DEFAULT_TOOLBOX);
+    reopened.loadSoftwareConfig(DEFAULT_SOFTWARE_CONFIG);
     check(reopened.variableTypes().size() == 17 && reopened.nodeTypes().at(0).types.at(0).typeKey == "System.Text", "default toolbox");
     auto restored = reopened.openProject(project);
     expect("MISSING_FACTORY", [&] { reopened.runTask(restored, "task", false); });

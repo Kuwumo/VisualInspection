@@ -114,7 +114,17 @@ int main() {
         std::unique_ptr<vi::log::VILogger> ownedLogger;
 #endif
         vi::core::VICore core;
-        core.loadToolbox(std::filesystem::path(executable).parent_path() / "toolbox.viconf");
+        const auto directory = std::filesystem::path(executable).parent_path();
+        auto config = directory / "software.viconf";
+        // Only a missing file permits fallback. Broken links and invalid databases are errors.
+        if (std::filesystem::symlink_status(config).type() == std::filesystem::file_type::not_found) {
+            const auto legacy = directory / "toolbox.viconf";
+            if (!std::filesystem::exists(legacy))
+                throw std::runtime_error("Missing software.viconf and toolbox.viconf in " + directory.u8string());
+            config = legacy;
+        }
+        core.loadSoftwareConfig(config);
+        std::clog << "Software configuration: " << config.u8string() << std::endl;
         const auto settings = core.settings();
         std::filesystem::create_directories(work / std::filesystem::u8path(settings.projectDirectory));
 #ifdef VISUALINSPECTION_BUILD_VILOG

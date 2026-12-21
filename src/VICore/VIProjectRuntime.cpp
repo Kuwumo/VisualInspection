@@ -138,8 +138,9 @@ void VIProjectRuntime::rename(std::string name) {
 }
 
 void VIProjectRuntime::setMetadata(std::string key, VIProjectInfo value) {
-    if (key.empty() || key == "name") {
-        throw std::invalid_argument("Expected a nonempty metadata key other than name");
+    detail::validateMetadataKey(key);
+    if ((key == "author" || key == "remarks") && !std::holds_alternative<std::string>(value)) {
+        throw std::invalid_argument("Author and remarks require text");
     }
     const auto it = data_.metadata.find(key);
     if (it == data_.metadata.end() || it->second != value) {
@@ -150,9 +151,7 @@ void VIProjectRuntime::setMetadata(std::string key, VIProjectInfo value) {
 }
 
 void VIProjectRuntime::removeMetadata(const std::string& key) {
-    if (key == "name") {
-        throw std::invalid_argument("Cannot remove project name");
-    }
+    detail::validateMetadataKey(key);
     if (data_.metadata.count(key)) {
         removedKeys_.insert(key);
         data_.metadata.erase(key);

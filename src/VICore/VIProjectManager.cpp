@@ -73,7 +73,10 @@ void VIProjectManager::activateNew(VIProjectSnapshot data, std::filesystem::path
 
 void VIProjectManager::createProject(std::string name) {
     detail::validateProjectName(name);
-    activateNew({{std::move(name), {}, {}}, {}}, {});
+    VIProjectSnapshot snapshot;
+    snapshot.project.name = std::move(name);
+    snapshot.project.identity = {detail::newProjectUid(), detail::utcNow(), std::nullopt};
+    activateNew(std::move(snapshot), {});
 }
 
 void VIProjectManager::openProject(const std::filesystem::path& path, ResolveFactory resolve) {
@@ -131,7 +134,14 @@ void VIProjectManager::saveProject(const std::filesystem::path& path) {
         throw std::logic_error("Destination is open in another project");
     }
     auto snapshot = entry.runtime.snapshot();
+    auto& identity = snapshot.project.identity;
+    identity.updatedAt = detail::utcNow();
+    if (!entry.path.empty() && id != current_) {
+        identity.uid = detail::newProjectUid();
+        identity.createdAt = identity.updatedAt;
+    }
     detail::writeProject(destination, snapshot, id != current_, entry.runtime.removedKeys_);
+    entry.runtime.data_.identity = std::move(identity);
     entry.path = std::move(destination);
     entry.runtime.markSaved(std::move(snapshot.variables));
 }

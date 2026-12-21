@@ -553,7 +553,7 @@ struct VIProtocol::Impl {
 
     std::string relativeProject(const std::string& absolute) const {
         const auto root = std::filesystem::absolute(work / std::filesystem::u8path(core.settings().projectDirectory)).lexically_normal();
-        return std::filesystem::relative(absolute, root).generic_string();
+        return std::filesystem::relative(std::filesystem::u8path(absolute), root).generic_u8string();
     }
 
     std::string handle(const std::string& line) {
@@ -680,22 +680,32 @@ struct VIProtocol::Impl {
         return parseId(requireString(params, "projectId"));
     }
 
+    Json projectIdentity() {
+        const auto view = core.currentProject().value();
+        return Json{{"projectId", std::to_string(view.projectId)}, {"projectUid", view.projectUid},
+                    {"uidConflict", view.uidConflict}};
+    }
+
     std::optional<Json> projectCommand(const std::string& cmd, const Json& params) {
         if (cmd == "project.create") {
             rejectUnknown(params, {"name"});
-            return Json{{"projectId", std::to_string(core.createProject(requireString(params, "name")))}};
+            core.createProject(requireString(params, "name"));
+            return projectIdentity();
         }
         if (cmd == "project.open") {
             rejectUnknown(params, {"path"});
             const auto path = resolveProject(requireString(params, "path"));
-            return Json{{"projectId", std::to_string(core.openProject(path))}};
+            core.openProject(path);
+            return projectIdentity();
         }
         if (cmd == "project.list") {
             rejectUnknown(params, {});
             const auto status = core.status();
             Json projects = Json::array();
             for (const auto& project : core.listProjects()) {
-                projects.push_back(Json{{"projectId", std::to_string(project.projectId)}, {"name", project.name}});
+                projects.push_back(Json{{"projectId", std::to_string(project.projectId)}, {"name", project.name},
+                                        {"projectUid", project.projectUid}, {"uidConflict", project.uidConflict},
+                                        {"path", project.path ? Json(relativeProject(*project.path)) : Json(nullptr)}});
             }
             return Json{{"currentProjectId", optionalId(status.currentProjectId)}, {"projects", std::move(projects)}};
         }
@@ -705,6 +715,11 @@ struct VIProtocol::Impl {
             if (!view) return Json{{"project", nullptr}};
             Json project = {{"projectId", std::to_string(view->projectId)}, {"name", view->name},
                             {"path", view->path ? Json(relativeProject(*view->path)) : Json(nullptr)},
+                            {"projectUid", view->projectUid}, {"uidConflict", view->uidConflict},
+                            {"author", view->author ? Json(*view->author) : Json(nullptr)},
+                            {"remarks", view->remarks ? Json(*view->remarks) : Json(nullptr)},
+                            {"createdAt", view->createdAt ? Json(*view->createdAt) : Json(nullptr)},
+                            {"updatedAt", view->updatedAt ? Json(*view->updatedAt) : Json(nullptr)},
                             {"dirty", view->dirty ? Json(*view->dirty) : Json(nullptr)},
                             {"running", view->running}, {"taskCount", view->taskCount}};
             return Json{{"project", std::move(project)}};
@@ -724,12 +739,18 @@ struct VIProtocol::Impl {
             rejectUnknown(params, {"projectId", "path", "overwrite"});
             const auto path = resolveProject(requireString(params, "path"));
             const auto saved = core.saveProjectAs(projectId(params), path, optionalBool(params, "overwrite", false));
-            return Json{{"path", relativeProject(saved)}, {"dirty", false}};
+            auto result = projectIdentity();
+            result["path"] = relativeProject(saved);
+            result["dirty"] = false;
+            return result;
         }
         if (cmd == "project.save") {
             rejectUnknown(params, {"projectId"});
             const auto saved = core.saveProject(projectId(params));
-            return Json{{"path", relativeProject(saved)}, {"dirty", false}};
+            auto result = projectIdentity();
+            result["path"] = relativeProject(saved);
+            result["dirty"] = false;
+            return result;
         }
         if (cmd == "project.close") {
             rejectUnknown(params, {"projectId", "discardUnsavedChanges"});

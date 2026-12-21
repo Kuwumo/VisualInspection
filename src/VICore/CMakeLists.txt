@@ -2,7 +2,8 @@
 add_library(VICoreInternal OBJECT
     VIPluginManager.cpp
     VIPluginManager.h
-    VIToolbox.cpp
+    VISoftwareConfig.cpp
+    VISoftwareConfig.h
     VIToolbox.h
     VIVariableManager.cpp
     VIVariableManager.h
@@ -38,18 +39,24 @@ set(CORE_VERSION "0.0.3.0")
 target_compile_definitions(VICore PRIVATE VISUALINSPECTION_CORE_VERSION="${CORE_VERSION}")
 target_include_directories(VICoreInternal PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 
-configure_file(toolbox.sql.in toolbox.sql @ONLY)
-add_executable(VIToolboxBuilder ToolboxBuilder.cpp)
-target_link_libraries(VIToolboxBuilder PRIVATE vi_sqlite3)
-target_compile_features(VIToolboxBuilder PRIVATE cxx_std_17)
-set_target_properties(VIToolboxBuilder PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
-set(toolbox_file "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/toolbox.viconf")
-add_custom_command(OUTPUT "${toolbox_file}"
-    COMMAND VIToolboxBuilder "${CMAKE_CURRENT_BINARY_DIR}/toolbox.sql" "${toolbox_file}"
-    DEPENDS VIToolboxBuilder "${CMAKE_CURRENT_BINARY_DIR}/toolbox.sql"
+configure_file(software.sql.in software.sql @ONLY)
+add_executable(VISoftwareConfigBuilder VISoftwareConfigBuilder.cpp)
+target_link_libraries(VISoftwareConfigBuilder PRIVATE vi_sqlite3)
+target_compile_features(VISoftwareConfigBuilder PRIVATE cxx_std_17)
+set_target_properties(VISoftwareConfigBuilder PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
+set(default_config "${CMAKE_CURRENT_BINARY_DIR}/defaults/$<CONFIG>/software.viconf")
+add_custom_command(OUTPUT "${default_config}"
+    COMMAND VISoftwareConfigBuilder "${CMAKE_CURRENT_BINARY_DIR}/software.sql" "${default_config}"
+    DEPENDS VISoftwareConfigBuilder "${CMAKE_CURRENT_BINARY_DIR}/software.sql"
     VERBATIM)
-add_custom_target(default_toolbox DEPENDS "${toolbox_file}")
-add_dependencies(VisualInspection default_toolbox)
+add_custom_target(default_software_config DEPENDS "${default_config}")
+set_property(TARGET default_software_config PROPERTY CONFIG_FILE "${default_config}")
+add_custom_target(deploy_software_config
+    COMMAND "${CMAKE_COMMAND}" "-DDEFAULT_CONFIG=${default_config}" "-DDESTINATION=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
+            -P "${PROJECT_SOURCE_DIR}/cmake/DeploySoftwareConfig.cmake"
+    VERBATIM)
+add_dependencies(deploy_software_config default_software_config)
+add_dependencies(VisualInspection deploy_software_config)
 
 # 仅导出 VICore 类，隐藏内部实现及内联符号。
 set_target_properties(VICore PROPERTIES

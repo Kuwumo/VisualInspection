@@ -75,7 +75,7 @@ vi::core::VICore core;
 
 `VIProjectRuntime::variables()` 管理工程共享变量，`VITask::variables()` 管理任务私有变量。每个作用域内名称非空且唯一，ID 从 1 开始递增。可以用 `find(id)` 或 `find(name)` 查询，找不到时返回 `nullptr`。`list()` 按创建顺序返回只读指针。
 
-[`.vipro` 工程文件](docs/VIProjectStorage.md) 从 v5 起保存节点配置和输入输出绑定，v6 增加节点输入默认值和旧布局标记。v4、v5 工程仍可读取，保存时升级至 v6。旧版程序无法读取升级后的文件。缺少工厂时可通过 `VICore::missingNodes()` 查询，节点定义及配置仍可保存。
+[`.vipro` 工程文件](docs/VIProjectStorage.md) 从 v5 起保存节点配置和输入输出绑定，v6 增加节点输入默认值和旧布局标记。v7 增加工程 UUID、作者、创建和修改时间、备注，允许同名。v4～v6 工程只读打开，保存时升级至 v7。旧版程序无法读取升级后的文件。缺少工厂时可通过 `VICore::missingNodes()` 查询，节点定义及配置仍可保存。
 
 普通变量保存当前值。`create()` 第四个参数传 `true` 可创建临时变量：`setValue()` 修改运行值，`setInitialValue()` 修改下次打开工程时使用的初值。保存时工程必须空闲。
 
@@ -132,8 +132,12 @@ void run() {
 
 TCP 请求、回复和工具箱槽位统一使用 [nlohmann/json v3.12.0](https://github.com/nlohmann/json/releases/tag/v3.12.0)。单头文件和 MIT 许可证位于 deps/nlohmann，构建无需联网。CMake 目标为 nlohmann_json::nlohmann_json。读取外部 JSON 时使用 src/VIBase/VIJson.h 中的 vi::json::parse，以拒绝重复键、BOM、原始 NUL 和超过 128 层的嵌套。序列化使用 dump()，客户端按字段名读取对象。
 
-## 本地工具箱
+## 软件配置与工具箱
 
-构建 VisualInspection 时会在程序旁生成 `toolbox.viconf`。部署时将它与可执行文件放在同一目录。VICore 0.0.3.0 启动时只读加载该文件，缺失、损坏或版本不匹配会导致启动失败。默认监听 127.0.0.1:7777，工程目录 projects 和日志配置 vilog.conf 相对于工作目录解析。
+[SW-003 软件配置](docs/features/SW-003-软件配置.md) 将系统设置、变量类型和工具箱划分为独立功能。工具箱管理分组、节点、槽位及插件映射。
 
-默认工具箱含 17 种变量类型和[系统工具／文本工具](docs/features/SW-004-系统工具-文本工具.md)。Windows 构建将 `VIText.dll` 放入程序旁的 `Tools/System/`。查询 `node.types` 不加载插件，创建或恢复节点时按需加载。未指定 DLL 的工具仍使用宿主注册的工厂。详见[插件接入](docs/features/SW-005-工具箱动态库插件管理.md)、[存储格式](docs/VIToolboxStorage.md)和[协议示例](docs/features/SW-002-TCP指令服务.md)。
+新部署使用可执行文件旁的 `software.viconf`。仅在新文件不存在时回退到 `toolbox.viconf`。两个文件并存时不合并，启动输出实际使用的路径。缺失、损坏或版本不匹配会导致启动失败。默认监听 127.0.0.1:7777，工程目录 projects 和日志配置 vilog.conf 相对于工作目录解析。
+
+构建先在构建目录生成默认数据库，再部署到程序旁。已修改的配置会保留。如果仅有自定义旧文件，继续使用旧文件。升级时不要直接覆盖已有配置，迁移到新文件名时先备份并核对 Runtime 版本。可用 `-DVISUALINSPECTION_DIST_DIR=<输出根目录>` 为并行联调指定独立输出位置。
+
+默认软件配置声明 17 种变量类型，工具箱包含[系统工具／文本工具](docs/features/SW-004-系统工具-文本工具.md)。Windows 构建将 `VIText.dll` 放入程序旁的 `Tools/System/`。查询 `node.types` 不加载插件，创建或恢复节点时按需加载。未指定 DLL 的工具仍使用宿主注册的工厂。详见[插件接入](docs/features/SW-005-工具箱动态库插件管理.md)、[存储格式](docs/VISoftwareConfigStorage.md)和[协议示例](docs/features/SW-002-TCP指令服务.md)。

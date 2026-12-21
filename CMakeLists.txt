@@ -17,7 +17,8 @@ endif()
 # 使用标准 C++ 模式。按配置把可执行文件和动态库放到 dist/debug、dist/release 等目录。
 # $<CONFIG> 在生成构建规则时取对应的配置名，再转换为小写。
 set(CMAKE_CXX_EXTENSIONS OFF)
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PROJECT_SOURCE_DIR}/dist/$<LOWER_CASE:$<CONFIG>>")
+set(VISUALINSPECTION_DIST_DIR "${PROJECT_SOURCE_DIR}/dist" CACHE PATH "Runtime output root")
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${VISUALINSPECTION_DIST_DIR}/$<LOWER_CASE:$<CONFIG>>")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
 
 # 主程序从 src/main.cpp 构建，各模块通过各自的 CMake 目标接入。

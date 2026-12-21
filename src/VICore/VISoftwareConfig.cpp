@@ -1,4 +1,4 @@
-#include "VIToolbox.h"
+#include "VISoftwareConfig.h"
 #include "VIPluginManager.h"
 #include "VIVariableManager.h"
 #include <cmath>
@@ -65,14 +65,14 @@ void checkPath(const std::string& path) {
             [](unsigned char c) { return c < 32 || c == 127; }), "Invalid relative path: " + path);
 }
 
-void readSettings(sqlite3* db, VIToolbox& box, const char* version) {
+void readSettings(sqlite3* db, VISoftwareSettings& s, const char* version) {
+    std::map<std::string, std::string> values;
     Rows rows(db, "SELECT key,value FROM settings");
-    while (rows.next()) require(box.values.emplace(rows.text(0), rows.text(1)).second, "Duplicate setting");
+    while (rows.next()) require(values.emplace(rows.text(0), rows.text(1)).second, "Duplicate setting");
     auto get = [&](const char* key) {
-        require(box.values.count(key), std::string("Missing setting: ") + key);
-        return box.values.at(key);
+        require(values.count(key), std::string("Missing setting: ") + key);
+        return values.at(key);
     };
-    auto& s = box.settings;
     s.runtimeVersion = get("runtime_version");
     if (s.runtimeVersion != version)
         throw VersionMismatch("runtime_version " + s.runtimeVersion + ", expected " + version);
@@ -90,7 +90,7 @@ void readSettings(sqlite3* db, VIToolbox& box, const char* version) {
     s.logEnabled = enabled == "1";
 }
 
-void readVariables(sqlite3* db, VIToolbox& box) {
+void readVariables(sqlite3* db, VISoftwareConfig& config) {
     static const std::map<sqlite3_int64, std::string> names = {
         {static_cast<int>(VITypeId::Unknown), "Unknown"},
         {static_cast<int>(VITypeId::Int8), "Int8"},
@@ -117,10 +117,10 @@ void readVariables(sqlite3* db, VIToolbox& box) {
         auto category = rows.integer(2);
         require(names.count(id), "Invalid type_id");
         require(category == (id < 100 ? 1 : 2) && name == names.at(id) &&
-                !box.find(static_cast<VITypeId>(id)), "Invalid or duplicate variable type: " + name);
-        box.variables.push_back({name, static_cast<VITypeId>(id), static_cast<VITypeCategory>(category)});
+                !config.find(static_cast<VITypeId>(id)), "Invalid or duplicate variable type: " + name);
+        config.variables.push_back({name, static_cast<VITypeId>(id), static_cast<VITypeCategory>(category)});
     }
-    require(!box.variables.empty(), "Empty variable_types");
+    require(!config.variables.empty(), "Empty variable_types");
 }
 
 template<class T>
@@ -161,7 +161,7 @@ VIVariableManager::Value scalarDefault(VITypeId type, const json::Json& value) {
     }
 }
 
-std::vector<VISlotView> readSlots(const std::string& text, const VIToolbox& box, bool input) {
+std::vector<VISlotView> readSlots(const std::string& text, const VISoftwareConfig& config, bool input) {
     auto list = json::parse(text);
     require(list.is_array() && list.size() <= 256, "Expected slot array");
     std::vector<VISlotView> slots;
@@ -176,7 +176,7 @@ std::vector<VISlotView> readSlots(const std::string& text, const VIToolbox& box,
         require(used.insert(slot).second && !name.empty() && name.find('\0') == name.npos,
                 "Duplicate slot or invalid name");
         auto validate = [&](const std::string& type) {
-            require(type != "Unknown" && std::any_of(box.variables.begin(), box.variables.end(),
+            require(type != "Unknown" && std::any_of(config.variables.begin(), config.variables.end(),
                     [&](const auto& v) { return type == v.type; }), "Invalid slot type: " + type);
         };
         if (item.contains("acceptedTypes")) {
@@ -198,7 +198,7 @@ std::vector<VISlotView> readSlots(const std::string& text, const VIToolbox& box,
         if (item.contains("defaultValue")) {
             require(!view.type.empty(), "Toolbox default needs a single type");
             const auto& value = item.at("defaultValue");
-            for (const auto& v : box.variables)
+            for (const auto& v : config.variables)
                 if (v.type == view.type) scalarDefault(v.typeId, value);
             view.defaultJson = value.dump();
         }
@@ -208,7 +208,8 @@ std::vector<VISlotView> readSlots(const std::string& text, const VIToolbox& box,
     return slots;
 }
 
-void readGroups(sqlite3* db, VIToolbox& box, bool v2) {
+void readGroups(sqlite3* db, VISoftwareConfig& config, bool v2) {
+    auto& box = config.toolbox;
     std::set<std::filesystem::path, PluginPathLess> libraries;
     std::map<std::string, std::size_t> index;
     std::set<std::string> names, keys;
@@ -243,8 +244,8 @@ void readGroups(sqlite3* db, VIToolbox& box, bool v2) {
                     require(libraries.insert(path).second, "Duplicate library: " + source.library);
                 }
             }
-            box.groups[i].types.push_back({key, nodes.text(2), readSlots(nodes.text(4), box, true),
-                                           readSlots(nodes.text(5), box, false)});
+            box.groups[i].types.push_back({key, nodes.text(2), readSlots(nodes.text(4), config, true),
+                                           readSlots(nodes.text(5), config, false)});
         } catch (const std::exception& e) {
             throw std::runtime_error(key + ": " + e.what());
         }
@@ -252,7 +253,7 @@ void readGroups(sqlite3* db, VIToolbox& box, bool v2) {
 }
 }
 
-std::unique_ptr<VIVariant> VIToolbox::inputDefault(const std::string& key, unsigned slot,
+std::unique_ptr<VIVariant> VISoftwareConfig::inputDefault(const std::string& key, unsigned slot,
                                                    const std::string& typedJson, bool legacy) const {
     auto item = json::parse(typedJson);
     require(item.is_object() && item.size() == 2 && item.at("type").is_string(), "Invalid typed default");
@@ -263,8 +264,8 @@ std::unique_ptr<VIVariant> VIToolbox::inputDefault(const std::string& key, unsig
     throw std::invalid_argument("Default type not accepted at input " + std::to_string(slot));
 }
 
-bool VIToolbox::accepts(const std::string& key, bool input, std::size_t slot, VITypeId type, bool legacy) const {
-    const auto* node = find(key);
+bool VISoftwareConfig::accepts(const std::string& key, bool input, std::size_t slot, VITypeId type, bool legacy) const {
+    const auto* node = toolbox.find(key);
     const auto* variable = find(type);
     if (!node || !variable) return false;
     if (legacy && key == "System.Text" && input && slot >= 250 && slot <= 255)
@@ -283,18 +284,18 @@ const VINodeTypeView* VIToolbox::find(const std::string& key) const {
     return nullptr;
 }
 
-const VIVariableTypeView* VIToolbox::find(VITypeId id) const {
+const VIVariableTypeView* VISoftwareConfig::find(VITypeId id) const {
     for (const auto& v : variables)
         if (v.typeId == id) return &v;
     return nullptr;
 }
 
-VIToolbox readToolbox(const std::filesystem::path& path, const char* version) {
+VISoftwareConfig readSoftwareConfig(const std::filesystem::path& path, const char* version) {
     require(path.extension() == ".viconf" && std::filesystem::is_regular_file(path), "Expected .viconf file");
     sqlite3* raw = nullptr;
     int rc = sqlite3_open_v2(path.u8string().c_str(), &raw, SQLITE_OPEN_READONLY, nullptr);
     std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
-    require(rc == SQLITE_OK, "Cannot open toolbox");
+    require(rc == SQLITE_OK, "Cannot open software configuration");
     auto exec = [&](const char* sql) {
         if (sqlite3_exec(raw, sql, nullptr, nullptr, nullptr) != SQLITE_OK)
             throw std::runtime_error(sqlite3_errmsg(raw));
@@ -306,9 +307,9 @@ VIToolbox readToolbox(const std::filesystem::path& path, const char* version) {
     };
     check("PRAGMA application_id", 0x56494346);
     Rows format(raw, "PRAGMA user_version");
-    require(format.next(), "Missing toolbox version");
+    require(format.next(), "Missing software configuration version");
     const auto revision = format.integer(0);
-    require(revision == 1 || revision == 2, "Unsupported toolbox version");
+    require(revision == 1 || revision == 2, "Unsupported software configuration version");
     check("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN "
           "('settings','variable_types','node_groups','nodes')", 4);
     // Check declared columns even when the catalog has no groups or nodes.
@@ -331,11 +332,11 @@ VIToolbox readToolbox(const std::filesystem::path& path, const char* version) {
                                              {"position","INTEGER"},{"inputs","TEXT"},{"outputs","TEXT"}};
     if (revision == 2) columns.insert({{"library","TEXT"},{"enabled","INTEGER"},{"version","TEXT"}});
     schema("nodes", columns);
-    VIToolbox box;
-    readSettings(raw, box, version);
-    readVariables(raw, box);
-    readGroups(raw, box, revision == 2);
+    VISoftwareConfig config;
+    readSettings(raw, config.settings, version);
+    readVariables(raw, config);
+    readGroups(raw, config, revision == 2);
     exec("COMMIT");
-    return box;
+    return config;
 }
 }

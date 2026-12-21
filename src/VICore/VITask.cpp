@@ -3,7 +3,7 @@
 
 #include "VITask.h"
 #include "VIProject.h"
-#include "VIToolbox.h"
+#include "VISoftwareConfig.h"
 #include "VIBase/VIJson.h"
 
 #include <algorithm>
@@ -57,7 +57,7 @@ struct TaskNode {
     VINodeArgs args;
     Slots<VINode::inputCount> inputs;
     Slots<VINode::outputCount> outputs;
-    const detail::VIToolbox* toolbox = nullptr;
+    const detail::VISoftwareConfig* software = nullptr;
     using Defaults = std::map<unsigned, std::unique_ptr<VIVariant>>;
     Defaults fallback;
     enum class State { Released, Pending, Initialized };
@@ -84,18 +84,18 @@ struct TaskNode {
 
     Defaults makeDefaults(const VIProjectNode& record) const {
         Defaults values;
-        if (!toolbox) return values;
-        const auto* definition = toolbox->find(record.typeKey);
+        if (!software) return values;
+        const auto* definition = software->toolbox.find(record.typeKey);
         const bool legacy = record.usesLegacyInputs();
         if (definition && !legacy) {
             for (const auto& input : definition->inputs) {
                 if (input.defaultJson.empty() || record.inputDefaults.count(input.slot)) continue;
                 auto typed = json::Json{{"type",input.type},{"value",json::parse(input.defaultJson)}};
-                values[input.slot] = toolbox->inputDefault(record.typeKey, input.slot, typed.dump(), false);
+                values[input.slot] = software->inputDefault(record.typeKey, input.slot, typed.dump(), false);
             }
         }
         for (const auto& [slot, typed] : record.inputDefaults)
-            values[slot] = toolbox->inputDefault(record.typeKey, slot, typed, legacy);
+            values[slot] = software->inputDefault(record.typeKey, slot, typed, legacy);
         return values;
     }
 
@@ -290,13 +290,13 @@ void VITask::attachNodes(std::function<VIProjectTask&()> record, bool& dirty, co
             try {
                 entry.instance = std::make_unique<TaskNode>(std::move(args), factory.create, factory.destroy);
                 auto& instance = *entry.instance;
-                instance.toolbox = factory.toolbox;
+                instance.software = factory.software;
                 instance.applyDefaults(instance.makeDefaults(definition));
                 const bool legacy = definition.usesLegacyInputs();
                 for (const auto& b : definition.bindings) {
                     auto* owner = b.project ? projectVariables_ : &variables_;
                     auto* variable = owner ? owner->find(b.variableId) : nullptr;
-                    if (!variable || (factory.toolbox && !factory.toolbox->accepts(definition.typeKey, b.input,
+                    if (!variable || (factory.software && !factory.software->accepts(definition.typeKey, b.input,
                                                                                    b.slot, variable->type(), legacy)))
                         throw std::runtime_error("Invalid stored binding: " + definition.id);
                     if (b.input) instance.bind(instance.inputs, b.slot, variable, &VINode::setInputs);
@@ -320,7 +320,7 @@ void VITask::attachNodes(std::function<VIProjectTask&()> record, bool& dirty, co
 }
 
 const VINode& VITask::createNode(VINodeArgs args, CreateNode create, DestroyNode destroy,
-                                 std::string typeKey, const detail::VIToolbox* toolbox) {
+                                 std::string typeKey, const detail::VISoftwareConfig* software) {
     requireIdle();
     if (!create || !destroy || args.id.empty() || impl_->find(args.id) != impl_->nodes.end()) {
         throw std::invalid_argument("Expected a unique node ID and a factory/destructor pair");
@@ -335,7 +335,7 @@ const VINode& VITask::createNode(VINodeArgs args, CreateNode create, DestroyNode
         try {
             VIProjectNode record{entry.id, entry.instance->args.name, entry.typeKey, entry.instance->args.config};
             record.legacyInputs = entry.instance->args.legacyInputs;
-            entry.instance->toolbox = toolbox;
+            entry.instance->software = software;
             entry.instance->applyDefaults(entry.instance->makeDefaults(record));
             impl_->record().nodes.push_back(std::move(record));
         } catch (...) {

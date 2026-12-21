@@ -1,12 +1,15 @@
 # .vipro 工程存储表设计
 
-**SQLite · 格式版本 v6 · [SW-001 工程存储](features/SW-001-工程存储.md) · [SW-004 节点配置与绑定](features/SW-004-系统工具-文本工具.md)**
+**SQLite · 格式版本 v7 · [SW-001 工程存储](features/SW-001-工程存储.md) · [SW-004 节点配置与绑定](features/SW-004-系统工具-文本工具.md)**
 
-一个工程对应一个 `.vipro` 文件，使用四张业务表保存工程基础信息、任务、节点和变量。
+每个文件包含一条工程记录。打开和提交前校验行数、UUID v4 以及 UTC 时间。详见 [SW-001](features/SW-001-工程存储.md)。
+
+一个工程对应一个 `.vipro` 文件，使用五张业务表保存工程基础信息、任务、节点和变量。
 
 | 表 | 每行表示 | 唯一标识 | 顺序 |
 | --- | --- | --- | --- |
-| `project` | 一项工程基础信息 | `key` | 无 |
+| `project` | 单行工程信息 | `project_id` | 无 |
+| `project_metadata` | 一项扩展信息 | `key` | 无 |
 | `tasks` | 工程中的一个任务 | `id` 在文件内唯一 | 按 `position` 升序 |
 | `task_nodes` | 任务中的一个节点实例 | `(task_id, id)` | 在各自任务内按 `position` 升序 |
 | `variables` | 一个工程或任务的顶层变量，可标记为临时 | 所属作用域内的 `id` | 各作用域内按数字 ID 升序 |
@@ -24,7 +27,7 @@
 
 ## 2. 一级字段与存储规则
 
-- **只拆到一级。** 以每张表的一条记录为单位，一个可保存的一级字段对应一列。工程基础信息沿用键值对，每项占一行。不得把整个任务、节点或变量打包成一个二进制对象。
+- **只拆到一级。** 以每张表的一条记录为单位，一个可保存的一级字段对应一列。工程扩展信息沿用键值对，每项占一行。不得把整个任务、节点或变量打包成一个二进制对象。
 - **复合字段不展开。** 数组、结构体、枚举等有子字段的值，在所属列中整体保存为一个 `BLOB`。不为子字段增加列、行或子表，不直接复制 C++ 对象内存。
 - **独立记录不重复保存。** 任务、节点、变量各有自己的 ID。节点和任务变量通过 `task_id` 关联任务，不再作为二进制列表重复写入任务行。
 
@@ -32,12 +35,9 @@
 
 ### 2.1 工程表 `project`
 
-| 一级字段 | SQLite 存储类型 | 来源与含义 | 约束 | 示例 |
-| --- | --- | --- | --- | --- |
-| `key` | TEXT | 工程基础信息的键名 | 主键，非空串 | `'name'` |
-| `value` | TEXT / BLOB | 该键对应的基础信息 | 普通信息用文本；复合信息用二进制；`name` 只允许非空文本 | `'瓶盖检测'` |
+工程表通过 singleton 约束只允许一行。project_id 为持久 UUID，name 非空且允许重名。author、remarks 可空，沿用元数据接口读写。created_at 和 updated_at 使用 UTC 毫秒时间，旧工程缺少创建时间时保留 NULL。password_hash 和 permissions 预留为 NULL，非空时拒绝打开和覆盖。
 
-`name` 是唯一必填键，对应 `VIProject::name`，可与文件名不同。应用在打开和提交前检查它是否存在。新增 `author`、`description` 等基础信息只需增加键值对，无需改表。未识别的键保留原值及其存储类型。
+扩展表 project_metadata 按非空文本主键 key 保存 TEXT 或 BLOB 类型的 value，保留 description 等未知键的值和类型。
 
 文件路径由工程管理器维护，[VIProjectId](../src/VICore/VIProject.h) 只在当前运行实例中有效，两者均不写入文件。参与任务运算的变量存入 `variables`，不作为工程基础信息保存。
 
@@ -110,7 +110,7 @@
 | 101 | `Struct` | BLOB | 整个结构体的字节载荷原样保存 |
 | 102 | `Enum` | BLOB | 枚举定义和选中下标整体序列化，确保数值重复时仍能还原原选项 |
 
-数组和枚举使用带版本、显式长度的小端二进制编码，本文不展开内部布局。首期不支持 `Custom`。`project.value` 和 `variables.value` 在建表时不声明固定类型，避免 SQLite 把数字文本自动转为数值。写入时按上表绑定，读取时按实际存储类型和字段约定校验。
+数组和枚举使用带版本、显式长度的小端二进制编码，本文不展开内部布局。首期不支持 `Custom`。`project_metadata.value` 和 `variables.value` 在建表时不声明固定类型，避免 SQLite 把数字文本自动转为数值。写入时按上表绑定，读取时按实际存储类型和字段约定校验。
 
 ## 3. 新文件建表 SQL
 
@@ -121,9 +121,20 @@ PRAGMA foreign_keys = ON;
 BEGIN IMMEDIATE;
 
 CREATE TABLE project (
+    singleton     INTEGER NOT NULL DEFAULT 1 UNIQUE CHECK (singleton = 1),
+    project_id    TEXT NOT NULL PRIMARY KEY CHECK (length(project_id) = 36),
+    name          TEXT NOT NULL CHECK (length(name) > 0),
+    author        TEXT,
+    created_at    TEXT,
+    updated_at    TEXT NOT NULL,
+    remarks       TEXT,
+    password_hash TEXT DEFAULT NULL,
+    permissions   TEXT DEFAULT NULL
+);
+
+CREATE TABLE project_metadata (
     key   TEXT NOT NULL PRIMARY KEY CHECK (typeof(key) = 'text' AND key <> ''),
-    value NOT NULL CHECK (typeof(value) IN ('text', 'blob')
-                          AND (key <> 'name' OR (typeof(value) = 'text' AND value <> '')))
+    value NOT NULL CHECK (typeof(value) IN ('text', 'blob'))
 );
 
 CREATE TABLE tasks (
@@ -186,9 +197,10 @@ CREATE UNIQUE INDEX variables_owner_id ON variables (COALESCE(task_id, ''), id);
 CREATE UNIQUE INDEX variables_owner_name ON variables (COALESCE(task_id, ''), name);
 CREATE INDEX variables_task ON variables (task_id);
 
-INSERT INTO project (key, value) VALUES ('name', '瓶盖检测');
+INSERT INTO project (project_id,name,created_at,updated_at)
+VALUES ('63d3f86b-00fd-4d00-b39f-07ca7c454bed','瓶盖检测','2026-12-21T08:30:00.000Z','2026-12-21T08:30:00.000Z');
 PRAGMA application_id = 0x56495052;
-PRAGMA user_version = 6;
+PRAGMA user_version = 7;
 COMMIT;
 ```
 
@@ -200,7 +212,7 @@ SQL 检查归属、类别及值的存储类型。应用还需检查各整数的�
 
 ```sql
 BEGIN IMMEDIATE;
-INSERT INTO project (key, value) VALUES ('description', '检测瓶盖是否缺失');
+INSERT INTO project_metadata (key, value) VALUES ('description', '检测瓶盖是否缺失');
 
 INSERT INTO tasks (id, position, selected) VALUES
     ('inspect', 1, 1),
@@ -220,7 +232,8 @@ VALUES
     (0, 1, 'inspect', '3', 'region',    2, 101, 0, X'01000200');
 COMMIT;
 
-SELECT key, value FROM project;
+SELECT project_id,name,author,created_at,updated_at,remarks FROM project;
+SELECT key, value FROM project_metadata;
 SELECT is_project, is_task, task_id, id, name, category, type_id, is_temporary, value
 FROM variables ORDER BY task_id, length(id), id;
 
@@ -241,15 +254,15 @@ ORDER BY t.position, n.position;
 
 ## 5. 工程读写
 
-**文件校验。** 检查 `application_id = 0x56495052`（VIPR）和版本 4、5 或 6。只读打开 v4 时按空配置和空绑定恢复。v5 继续读取已有配置和绑定。两者都没有实例默认值。旧文本节点已使用 250～255 号输入时保留旧布局。首次保存时在写事务内补齐缺少的列并升级至 v6。需要兼容旧程序时应先另存副本。
+**文件校验。** 检查 `application_id = 0x56495052`（VIPR）和版本 4～7。只读打开 v4 时按空配置和空绑定恢复。v5 继续读取已有配置和绑定。两者都没有实例默认值。旧文本节点已使用 250～255 号输入时保留旧布局。首次保存时在写事务内补齐缺少的列并升级至 v7。需要兼容旧程序时应先另存副本。
 
 **修改标记。** 工程基础信息、变量定义、普通变量的值（含运行写入）或临时变量的配置初值变化时，标记工程已修改。仅临时变量的运行值变化时，不标记。
 
-**保存。** 在任务空闲时校验工程数据，再开启 `BEGIN IMMEDIATE`。原地保存按键更新基础信息，仅删除明确移除的可选键。另存为时用源工程的完整键值集合（含未识别键）替换目标集合，不保留目标独有的键。
+**保存。** 在任务空闲时校验工程数据，再开启 `BEGIN IMMEDIATE`。原地保存更新工程行，按键更新扩展信息，仅删除明确移除的可选键。另存为时用源工程的完整键值集合（含未识别键）替换目标集合，不保留目标独有的键。
 
 先清空变量和节点，再重写任务，最后写入节点和变量。任务和节点序号按各自列表从 1 重新编号，读入时允许有间隔。`name` 和外键检查通过后提交；任一步失败则回滚，保留未保存标记。
 
-**加载。** 在同一读事务内读取四张表。先恢复工程基础信息和任务，再将变量按归属载入各自的变量管理器，最后按任务内序号恢复节点。变量类型不支持、载荷与类型不符或所属任务不存在时，拒绝加载并报告变量 ID 和归属。
+**加载。** 在同一读事务内读取五张表。先恢复工程基础信息和任务，再将变量按归属载入各自的变量管理器，最后按任务内序号恢复节点。变量类型不支持、载荷与类型不符或所属任务不存在时，拒绝加载并报告变量 ID 和归属。
 
 **变量恢复。** 现有 `VIVariableManager::create()` 自动分配 ID，不能直接还原有缺口的 ID 序列。加载时需保留原 ID，各作用域从已有最大 ID 的下一个值继续分配，空表从 1 开始，溢出时拒绝新增。临时变量的配置初值需与运行值分开维护。
 

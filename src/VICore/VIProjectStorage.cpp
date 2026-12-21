@@ -8,6 +8,10 @@
 #include <sqlite3.h>
 
 #include <cctype>
+#include <chrono>
+#include <ctime>
+#include <iomanip>
+#include <sstream>
 #include <charconv>
 #include <memory>
 #include <stdexcept>
@@ -17,18 +21,106 @@
 #include <utility>
 
 namespace vi::core::detail {
+std::string newProjectUid() {
+    unsigned char bytes[16];
+    sqlite3_randomness(sizeof bytes, bytes);
+    bytes[6] = (bytes[6] & 15) | 0x40;
+    bytes[8] = (bytes[8] & 63) | 0x80;
+    constexpr char hex[] = "0123456789abcdef";
+    std::string uid;
+    for (int i = 0; i < 16; ++i) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) uid += '-';
+        uid += hex[bytes[i] >> 4];
+        uid += hex[bytes[i] & 15];
+    }
+    return uid;
+}
+
+std::string utcNow() {
+    using namespace std::chrono;
+    const auto now = system_clock::now();
+    const auto whole = time_point_cast<seconds>(now);
+    const auto time = system_clock::to_time_t(whole);
+    std::tm utc{};
+#ifdef _WIN32
+    if (gmtime_s(&utc, &time)) throw std::runtime_error("Invalid system time");
+#else
+    if (!gmtime_r(&time, &utc)) throw std::runtime_error("Invalid system time");
+#endif
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << std::put_time(&utc, "%Y-%m-%dT%H:%M:%S.") << std::setfill('0')
+        << std::setw(3) << duration_cast<milliseconds>(now - whole).count() << 'Z';
+    return out.str();
+}
+
+void validateMetadataKey(std::string_view key) {
+    if (key == "author" || key == "remarks") return;
+    std::string normalized;
+    for (unsigned char c : key) {
+        if (c != '_' && c != '-' && c != '.' && !std::isspace(c))
+            normalized += static_cast<char>(std::tolower(c));
+    }
+    static const std::unordered_set<std::string> reserved{
+        "", "name", "projectid", "projectuid", "singleton", "createdat", "updatedat",
+        "author", "remarks", "pwd", "passwd", "密码", "权限"};
+    if (reserved.count(normalized) || normalized.find("password") != std::string::npos ||
+        normalized.find("permission") != std::string::npos)
+        throw std::invalid_argument("Reserved or unsupported project metadata key");
+}
+
 namespace {
+bool validTime(const std::string& value) {
+    constexpr std::string_view pattern = "####-##-##T##:##:##.###Z";
+    if (value.size() != pattern.size()) return false;
+    for (size_t i = 0; i < value.size(); ++i) {
+        if (pattern[i] == '#' ? (value[i] < '0' || value[i] > '9') : value[i] != pattern[i]) return false;
+    }
+    const int year = std::stoi(value.substr(0, 4));
+    const int month = std::stoi(value.substr(5, 2));
+    const int day = std::stoi(value.substr(8, 2));
+    const bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    const int days[] = {0,31,leap ? 29 : 28,31,30,31,30,31,31,30,31,30,31};
+    return year && month && month <= 12 && day && day <= days[month] &&
+           std::stoi(value.substr(11, 2)) < 24 && std::stoi(value.substr(14, 2)) < 60 &&
+           std::stoi(value.substr(17, 2)) < 60;
+}
+
+bool validUid(const std::string& uid) {
+    if (uid.size() != 36 || uid[14] != '4' || std::string_view("89ab").find(uid[19]) == std::string_view::npos)
+        return false;
+    for (size_t i = 0; i < uid.size(); ++i) {
+        const bool dash = i == 8 || i == 13 || i == 18 || i == 23;
+        if (dash ? uid[i] != '-' : std::string_view("0123456789abcdef").find(uid[i]) == std::string_view::npos)
+            return false;
+    }
+    return true;
+}
+
 constexpr int applicationId = 0x56495052; // VIPR
-constexpr int schemaVersion = 6;
+constexpr int schemaVersion = 7;
 constexpr int busyTimeoutMs = 2000;
 
-constexpr auto createSchema = R"sql(
+constexpr auto projectSchema = R"sql(
 CREATE TABLE project (
-    key   TEXT NOT NULL PRIMARY KEY CHECK (typeof(key) = 'text' AND key <> ''),
-    value NOT NULL CHECK (typeof(value) IN ('text', 'blob')
-                          AND (key <> 'name' OR (typeof(value) = 'text' AND value <> '')))
+    singleton     INTEGER NOT NULL DEFAULT 1 UNIQUE CHECK (singleton = 1),
+    project_id    TEXT NOT NULL PRIMARY KEY CHECK (length(project_id) = 36),
+    name          TEXT NOT NULL CHECK (length(name) > 0),
+    author        TEXT,
+    created_at    TEXT,
+    updated_at    TEXT NOT NULL,
+    remarks       TEXT,
+    password_hash TEXT DEFAULT NULL,
+    permissions   TEXT DEFAULT NULL
 );
 
+CREATE TABLE project_metadata (
+    key   TEXT NOT NULL PRIMARY KEY CHECK (typeof(key) = 'text' AND key <> ''),
+    value NOT NULL CHECK (typeof(value) IN ('text', 'blob'))
+);
+)sql";
+
+constexpr auto createSchema = R"sql(
 CREATE TABLE tasks (
     id         TEXT NOT NULL PRIMARY KEY CHECK (id <> ''),
     position   INTEGER NOT NULL UNIQUE
@@ -213,7 +305,11 @@ VIStoredValue readValue(sqlite3_stmt* statement, int column) {
 template<typename T>
 void bindField(sqlite3_stmt* statement, int index, const T& value) {
     int result;
-    if constexpr (std::is_integral_v<T> || std::is_enum_v<T>) {
+    if constexpr (std::is_same_v<T, std::optional<std::string>>) {
+        if (value) bindField(statement, index, *value);
+        else bindField(statement, index, std::monostate{});
+        return;
+    } else if constexpr (std::is_integral_v<T> || std::is_enum_v<T>) {
         result = sqlite3_bind_int64(statement, index, static_cast<sqlite3_int64>(value));
     } else if constexpr (std::is_same_v<T, double>) {
         result = sqlite3_bind_double(statement, index, value);
@@ -247,31 +343,38 @@ void writeRow(const Statement& query, const Fields&... fields) {
     check(database, sqlite3_reset(statement), SQLITE_OK, "Cannot reset project database statement");
 }
 
+void readMetadata(sqlite3*, VIProject&, bool legacy);
+
 void ensureSchema(sqlite3* database, bool allowCreate) {
     const auto id = scalar(database, "PRAGMA application_id");
     const auto version = scalar(database, "PRAGMA user_version");
-    if (id == applicationId && version == schemaVersion) {
-        return;
-    }
-    if (id == applicationId && (version == 4 || version == 5)) {
-        if (allowCreate && version == 4) {
+    if (id == applicationId && version >= 4 && version <= schemaVersion) {
+        if (!allowCreate) return;
+        // Validate existing security fields before replacing even an overwrite target.
+        VIProject existing;
+        readMetadata(database, existing, version < schemaVersion);
+        if (version == schemaVersion) return;
+        if (version == 4) {
             execute(database, "ALTER TABLE task_nodes ADD COLUMN config TEXT NOT NULL DEFAULT '{}';"
                               "ALTER TABLE task_nodes ADD COLUMN bindings TEXT NOT NULL DEFAULT '[]';");
         }
-        if (allowCreate) {
+        if (version < 6) {
             execute(database, "ALTER TABLE task_nodes ADD COLUMN input_defaults TEXT NOT NULL DEFAULT '[]';"
-                              "ALTER TABLE task_nodes ADD COLUMN legacy_inputs INTEGER NOT NULL DEFAULT 0 CHECK(legacy_inputs IN (0,1));"
-                              "PRAGMA user_version = 6;");
+                              "ALTER TABLE task_nodes ADD COLUMN legacy_inputs INTEGER NOT NULL DEFAULT 0 CHECK(legacy_inputs IN (0,1));");
         }
+        execute(database, "ALTER TABLE project RENAME TO legacy_project");
+        execute(database, projectSchema);
+        execute(database, "INSERT INTO project_metadata SELECT key,value FROM legacy_project "
+                          "WHERE key NOT IN ('name','author','remarks'); DROP TABLE legacy_project;");
         return;
     }
     if (!allowCreate || id != 0 || version != 0 ||
         scalar(database, "SELECT EXISTS(SELECT 1 FROM sqlite_master)") != 0) {
-        throw std::runtime_error("Expected a VIPR v4, v5 or v6 project database");
+        throw std::runtime_error("Expected a VIPR v4 through v7 project database");
     }
+    execute(database, projectSchema);
     execute(database, createSchema);
-    const auto marker = "PRAGMA application_id = " + std::to_string(applicationId) +
-                        "; PRAGMA user_version = " + std::to_string(schemaVersion);
+    const auto marker = "PRAGMA application_id = " + std::to_string(applicationId);
     execute(database, marker.c_str());
 }
 
@@ -382,8 +485,29 @@ void validateSnapshot(const VIProjectSnapshot& snapshot) {
     }
 }
 
-void readMetadata(sqlite3* database, VIProject& project) {
-    const auto query = prepare(database, "SELECT key, value FROM project");
+void readMetadata(sqlite3* database, VIProject& project, bool legacy) {
+    auto& identity = project.identity;
+    if (legacy) {
+        identity.uid = newProjectUid();
+    } else {
+        const auto record = prepare(database,
+            "SELECT singleton,project_id,name,created_at,updated_at,author,remarks,"
+            "password_hash IS NOT NULL OR permissions IS NOT NULL FROM project");
+        auto* r = record.get();
+        if (!nextRow(r) || readInteger(r, 0) != 1) throw std::runtime_error("Missing project record");
+        if (readInteger(r, 7)) throw std::runtime_error("Unsupported project security settings");
+        identity.uid = readText(r, 1);
+        project.name = readText(r, 2);
+        if (sqlite3_column_type(r, 3) != SQLITE_NULL) identity.createdAt = readText(r, 3);
+        identity.updatedAt = readText(r, 4);
+        if (sqlite3_column_type(r, 5) != SQLITE_NULL) project.metadata.emplace("author", readText(r, 5));
+        if (sqlite3_column_type(r, 6) != SQLITE_NULL) project.metadata.emplace("remarks", readText(r, 6));
+        if (!validUid(identity.uid) || !validTime(*identity.updatedAt) ||
+            (identity.createdAt && !validTime(*identity.createdAt)) || nextRow(r))
+            throw std::runtime_error("Invalid project identity, timestamp or row count");
+    }
+    const auto query = prepare(database, legacy ? "SELECT key,value FROM project" :
+                                                 "SELECT key,value FROM project_metadata");
     auto* row = query.get();
     while (nextRow(row)) {
         auto key = readText(row, 0);
@@ -394,6 +518,9 @@ void readMetadata(sqlite3* database, VIProject& project) {
             project.name = readText(row, 1);
             validateProjectName(project.name);
         } else {
+            validateMetadataKey(key);
+            if ((key == "author" || key == "remarks") && (!legacy || sqlite3_column_type(row, 1) != SQLITE_TEXT))
+                throw std::runtime_error("Conflicting project metadata field");
             VIProjectInfo value;
             if (sqlite3_column_type(row, 1) == SQLITE_BLOB) {
                 value = readBlob(row, 1);
@@ -405,6 +532,7 @@ void readMetadata(sqlite3* database, VIProject& project) {
             }
         }
     }
+    validateProjectName(project.name);
 }
 
 void readTasks(sqlite3* database, VIProject& project) {
@@ -515,10 +643,20 @@ void readNodes(sqlite3* database, VIProject& project) {
 
 void writeMetadata(sqlite3* database, const VIProject& project, bool replaceMetadata,
                    const std::set<std::string>& removedKeys) {
+    const auto text = [&](const char* key) -> std::optional<std::string> {
+        const auto it = project.metadata.find(key);
+        if (it == project.metadata.end()) return std::nullopt;
+        return std::get<std::string>(it->second);
+    };
+    execute(database, "DELETE FROM project");
+    writeRow(prepare(database, "INSERT INTO project(project_id,name,author,created_at,updated_at,remarks)"
+                               " VALUES(?,?,?,?,?,?)"),
+             project.identity.uid, project.name, text("author"), project.identity.createdAt,
+             project.identity.updatedAt, text("remarks"));
     if (replaceMetadata) {
-        execute(database, "DELETE FROM project");
+        execute(database, "DELETE FROM project_metadata");
     } else if (!removedKeys.empty()) {
-        const auto remove = prepare(database, "DELETE FROM project WHERE key = ?");
+        const auto remove = prepare(database, "DELETE FROM project_metadata WHERE key = ?");
         for (const auto& key : removedKeys) {
             if (key != "name" && !project.metadata.count(key)) {
                 writeRow(remove, key);
@@ -526,11 +664,11 @@ void writeMetadata(sqlite3* database, const VIProject& project, bool replaceMeta
         }
     }
     const auto upsert = prepare(database,
-        "INSERT INTO project(key, value) VALUES(?, ?) "
+        "INSERT INTO project_metadata(key, value) VALUES(?, ?) "
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value");
-    writeRow(upsert, std::string("name"), project.name);
     for (const auto& [key, value] : project.metadata) {
-        writeRow(upsert, key, value);
+        validateMetadataKey(key);
+        if (key != "author" && key != "remarks") writeRow(upsert, key, value);
     }
 }
 
@@ -587,7 +725,7 @@ VIProjectSnapshot readProject(const std::filesystem::path& path) {
     execute(database.get(), "BEGIN");
     ensureSchema(database.get(), false);
     VIProjectSnapshot snapshot;
-    readMetadata(database.get(), snapshot.project);
+    readMetadata(database.get(), snapshot.project, scalar(database.get(), "PRAGMA user_version") < schemaVersion);
     readTasks(database.get(), snapshot.project);
     readVariables(database.get(), snapshot);
     readNodes(database.get(), snapshot.project);
@@ -608,11 +746,14 @@ void writeProject(const std::filesystem::path& path, const VIProjectSnapshot& sn
     ensureSchema(database.get(), true);
     writeMetadata(database.get(), snapshot.project, replaceMetadata, removedKeys);
     writeContents(database.get(), snapshot);
-    const auto name = prepare(database.get(), "SELECT value FROM project WHERE key = 'name'");
-    if (!nextRow(name.get()) || readText(name.get(), 0) != snapshot.project.name || nextRow(name.get())) {
-        throw std::runtime_error("Missing or invalid saved project name");
-    }
+    VIProject saved;
+    readMetadata(database.get(), saved, false);
+    if (saved.name != snapshot.project.name || saved.identity.uid != snapshot.project.identity.uid ||
+        saved.identity.createdAt != snapshot.project.identity.createdAt ||
+        saved.identity.updatedAt != snapshot.project.identity.updatedAt)
+        throw std::runtime_error("Invalid saved project record");
     checkForeignKeys(database.get());
+    execute(database.get(), "PRAGMA user_version = 7");
     execute(database.get(), "COMMIT");
 }
 }

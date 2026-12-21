@@ -4,7 +4,7 @@
 
 inline auto fixture(const std::filesystem::path& work, const std::string& changes = {}) {
     auto path = work / "probe.viconf";
-    std::filesystem::copy_file(DEFAULT_TOOLBOX, path, std::filesystem::copy_options::overwrite_existing);
+    std::filesystem::copy_file(DEFAULT_SOFTWARE_CONFIG, path, std::filesystem::copy_options::overwrite_existing);
     sqlite3* db = nullptr;
     check(sqlite3_open(path.u8string().c_str(), &db) == SQLITE_OK, "open fixture");
     std::string sql = R"(

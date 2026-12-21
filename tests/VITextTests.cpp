@@ -41,7 +41,7 @@ template<class F> void reject(const char* code, F f) {
 
 void exercise(const fs::path& work) {
     VICore core;
-    core.loadToolbox(DEFAULT_TOOLBOX);
+    core.loadSoftwareConfig(DEFAULT_SOFTWARE_CONFIG);
     vi::protocol::VIProtocol protocol(core, nullptr, work);
     auto types = call(protocol, R"({"v":1,"id":"types","cmd":"node.types","params":{}})");
     check(contains(types, "System.Text") && contains(types, "acceptedTypes") && !GetModuleHandleW(L"VIText.dll"), "text catalog");
@@ -178,7 +178,7 @@ void exercise(const fs::path& work) {
     check(sqlite3_open(project.u8string().c_str(), &db)==SQLITE_OK, "open migration fixture");
     check(sqlite3_exec(db, "ALTER TABLE task_nodes DROP COLUMN input_defaults; ALTER TABLE task_nodes DROP COLUMN legacy_inputs;"
                            "ALTER TABLE task_nodes DROP COLUMN config; ALTER TABLE task_nodes DROP COLUMN bindings;"
-                           "PRAGMA user_version=4;",nullptr,nullptr,nullptr)==SQLITE_OK, "simulate v4");
+                           "INSERT INTO project_metadata SELECT 'name',name FROM project; DROP TABLE project; ALTER TABLE project_metadata RENAME TO project;PRAGMA user_version=4;",nullptr,nullptr,nullptr)==SQLITE_OK, "simulate v4");
     sqlite3_close(db);
     id=core.openProject(project);
     check(core.nodeConfig(id,"t","n")=="{}" && core.bindings(id,"t","n").empty(), "read v4");
@@ -191,7 +191,7 @@ void exercise(const fs::path& work) {
 
 void slotMode(const fs::path& work) {
     VICore core;
-    core.loadToolbox(DEFAULT_TOOLBOX);
+    core.loadSoftwareConfig(DEFAULT_SOFTWARE_CONFIG);
     vi::protocol::VIProtocol protocol(core, nullptr, work);
     auto id = core.createProject("slots");
     core.createTask(id,"t");
@@ -270,7 +270,7 @@ void slotMode(const fs::path& work) {
     check(sqlite3_exec(db,R"(ALTER TABLE task_nodes DROP COLUMN input_defaults;
         ALTER TABLE task_nodes DROP COLUMN legacy_inputs;
         UPDATE task_nodes SET bindings='[{"input":true,"project":false,"slot":250,"id":2}]';
-        PRAGMA user_version=5;)",nullptr,nullptr,nullptr)==SQLITE_OK,"v5 fixture");
+        INSERT INTO project_metadata SELECT 'name',name FROM project; DROP TABLE project; ALTER TABLE project_metadata RENAME TO project;PRAGMA user_version=5;)",nullptr,nullptr,nullptr)==SQLITE_OK,"v5 fixture");
     sqlite3_close(db);
     id=core.openProject(project);
     check(core.node(id,"t","n").legacyInputs,"legacy layout warning");
@@ -285,7 +285,7 @@ void slotMode(const fs::path& work) {
 void stress(const fs::path& work) {
     auto write = [&](const char* text) {
         VICore core;
-        core.loadToolbox(DEFAULT_TOOLBOX);
+        core.loadSoftwareConfig(DEFAULT_SOFTWARE_CONFIG);
         auto id = core.createProject(text);
         core.createTask(id,"t");
         Json config{{"filePath",(work/"multi.txt").u8string()},{"items",Json::array({{{"source","constant"},{"value",text}}})}};
