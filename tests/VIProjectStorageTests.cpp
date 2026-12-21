@@ -107,7 +107,7 @@ void metadata() {
     reject([&] { project.removeMetadata("name"); });
     manager.saveProject(source.path);
     sql(source.path,
-        "SELECT user_version=4 FROM pragma_user_version;"
+        "SELECT user_version=6 FROM pragma_user_version;"
         "SELECT application_id=0x56495052 FROM pragma_application_id;"
         "SELECT count(*)=4 FROM sqlite_master WHERE type='table' AND "
         "name IN ('project','tasks','task_nodes','variables');"

@@ -68,7 +68,7 @@ int main() try {
     VICore reopened;
     reopened.registerNodeType("probe", createProbe, destroyProbe);
     reopened.loadToolbox(DEFAULT_TOOLBOX);
-    check(reopened.variableTypes().size() == 17 && reopened.nodeTypes().empty(), "default toolbox");
+    check(reopened.variableTypes().size() == 17 && reopened.nodeTypes().at(0).types.at(0).typeKey == "System.Text", "default toolbox");
     auto restored = reopened.openProject(project);
     expect("MISSING_FACTORY", [&] { reopened.runTask(restored, "task", false); });
     reopened.saveProject(restored);

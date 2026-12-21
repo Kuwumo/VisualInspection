@@ -15,10 +15,25 @@ namespace vi::core {
 // 仅在当前 VICore 实例中有效。0 表示没有当前工程，不写入工程文件。
 using VIProjectId = std::uint64_t;
 
+struct VIStoredBinding {
+    bool input;
+    unsigned slot;
+    bool project;
+    std::uint64_t variableId;
+};
+
 struct VIProjectNode {
     std::string id;
     std::string name;
     std::string typeKey;
+    std::string config = "{}";
+    std::vector<VIStoredBinding> bindings;
+    std::map<unsigned, std::string> inputDefaults; // slot -> JSON {type, value}
+    bool legacyInputs = false;
+
+    bool usesLegacyInputs() const noexcept {
+        return legacyInputs || (typeKey == "System.Text" && config != "{}");
+    }
 };
 
 struct VIProjectTask {

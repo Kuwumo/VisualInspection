@@ -17,7 +17,8 @@ const char* commands[] = {
     "task.create", "task.list", "task.get", "task.move", "task.setSelected", "task.remove",
     "task.initialize", "task.release", "task.missingNodes",
     "system.settings", "variable.types", "node.types", "node.create", "node.list", "node.get", "node.rename", "node.move", "node.remove",
-    "node.initialize", "node.release", "node.bind", "node.unbind", "node.bindings",
+    "node.initialize", "node.release", "node.bind", "node.unbind", "node.bindings", "node.config.get", "node.config.set",
+    "node.default.get", "node.default.set", "node.default.clear",
     "variable.create", "variable.list", "variable.get", "variable.rename", "variable.setValue",
     "variable.setInitialValue", "variable.remove",
     "project.run", "task.run", "node.run", "run.status", "run.stop", "run.wait", "run.latest",
@@ -115,7 +116,7 @@ void catalog() {
     const auto work = makeWork("vi-protocol-catalog");
     vi::core::VICore core;
     vi::protocol::VIProtocol protocol(core, nullptr, work);
-    check(sizeof(commands) / sizeof(commands[0]) == 57, "V3 command count");
+    check(sizeof(commands) / sizeof(commands[0]) == 62, "V3 command count");
     int index = 0;
     for (const char* cmd : commands) {
         const auto reply = call(protocol, std::string("{\"v\":1,\"id\":\"c") + std::to_string(index++) +

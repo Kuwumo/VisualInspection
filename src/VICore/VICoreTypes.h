@@ -18,6 +18,9 @@ struct VISlotView {
     std::string name;
     std::string type;
     bool required;
+    std::vector<std::string> acceptedTypes;
+    std::string role;
+    std::string defaultJson; // Empty means absent. A literal empty string is encoded as "".
 };
 
 struct VINodeTypeView {
@@ -81,6 +84,12 @@ struct VIArrayElement {
     VIValue value;
 };
 
+struct VIInputView {
+    std::string source;
+    std::string instanceDefaultJson;
+    VIValue effective;
+};
+
 struct VIProjectSummary {
     std::uint64_t projectId = 0;
     std::string name;
@@ -109,6 +118,7 @@ struct VINodeView {
     std::string typeKey;
     std::string name;
     std::string state;
+    bool legacyInputs = false;
 };
 
 struct VIMissingNode {

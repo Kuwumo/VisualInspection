@@ -2,6 +2,7 @@
 // 修改时间：2026-12-17
 
 #include "VIProjectStorage.h"
+#include "VIBase/VIJson.h"
 #include "VIVariableCodec.h"
 
 #include <sqlite3.h>
@@ -18,7 +19,7 @@
 namespace vi::core::detail {
 namespace {
 constexpr int applicationId = 0x56495052; // VIPR
-constexpr int schemaVersion = 4;
+constexpr int schemaVersion = 6;
 constexpr int busyTimeoutMs = 2000;
 
 constexpr auto createSchema = R"sql(
@@ -42,6 +43,10 @@ CREATE TABLE task_nodes (
              CHECK (typeof(position) = 'integer' AND position > 0),
     name     TEXT NOT NULL DEFAULT '',
     type_key TEXT NOT NULL CHECK (type_key <> ''),
+    config TEXT NOT NULL DEFAULT '{}',
+    bindings TEXT NOT NULL DEFAULT '[]',
+    input_defaults TEXT NOT NULL DEFAULT '[]',
+    legacy_inputs INTEGER NOT NULL DEFAULT 0 CHECK(legacy_inputs IN (0,1)),
     PRIMARY KEY (task_id, id),
     UNIQUE (task_id, position),
     FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
@@ -248,9 +253,21 @@ void ensureSchema(sqlite3* database, bool allowCreate) {
     if (id == applicationId && version == schemaVersion) {
         return;
     }
+    if (id == applicationId && (version == 4 || version == 5)) {
+        if (allowCreate && version == 4) {
+            execute(database, "ALTER TABLE task_nodes ADD COLUMN config TEXT NOT NULL DEFAULT '{}';"
+                              "ALTER TABLE task_nodes ADD COLUMN bindings TEXT NOT NULL DEFAULT '[]';");
+        }
+        if (allowCreate) {
+            execute(database, "ALTER TABLE task_nodes ADD COLUMN input_defaults TEXT NOT NULL DEFAULT '[]';"
+                              "ALTER TABLE task_nodes ADD COLUMN legacy_inputs INTEGER NOT NULL DEFAULT 0 CHECK(legacy_inputs IN (0,1));"
+                              "PRAGMA user_version = 6;");
+        }
+        return;
+    }
     if (!allowCreate || id != 0 || version != 0 ||
         scalar(database, "SELECT EXISTS(SELECT 1 FROM sqlite_master)") != 0) {
-        throw std::runtime_error("Expected a VIPR v4 project database");
+        throw std::runtime_error("Expected a VIPR v4, v5 or v6 project database");
     }
     execute(database, createSchema);
     const auto marker = "PRAGMA application_id = " + std::to_string(applicationId) +
@@ -354,6 +371,15 @@ void validateSnapshot(const VIProjectSnapshot& snapshot) {
                                      error.what());
         }
     }
+    for (const auto& task : project.tasks) {
+        for (const auto& node : task.nodes) {
+            for (const auto& binding : node.bindings) {
+                const auto owner = scopes.find(binding.project ? std::string_view{} : std::string_view(task.id));
+                if (owner == scopes.end() || !owner->second.ids.count(binding.variableId))
+                    throw std::runtime_error("Missing bound variable: " + task.id + "/" + node.id);
+            }
+        }
+    }
 }
 
 void readMetadata(sqlite3* database, VIProject& project) {
@@ -431,9 +457,12 @@ void readNodes(sqlite3* database, VIProject& project) {
     for (auto& task : project.tasks) {
         tasks.emplace(task.id, &task);
     }
-    const auto query = prepare(database,
-        "SELECT task_id, id, position, name, type_key FROM task_nodes "
-        "ORDER BY task_id COLLATE BINARY, position");
+    const auto version = scalar(database, "PRAGMA user_version");
+    std::string sql = "SELECT task_id,id,position,name,type_key,";
+    sql += version == 4 ? "'{}','[]'," : "config,bindings,";
+    sql += version < 6 ? "'[]',0" : "input_defaults,legacy_inputs";
+    sql += " FROM task_nodes ORDER BY task_id COLLATE BINARY,position";
+    const auto query = prepare(database, sql.c_str());
     auto* row = query.get();
     VIProjectTask* previousTask = nullptr;
     std::int64_t previous = 0;
@@ -452,6 +481,35 @@ void readNodes(sqlite3* database, VIProject& project) {
         previousTask = task;
         previous = position;
         task->nodes.push_back({std::move(id), readText(row, 3), readText(row, 4)});
+        auto& node = task->nodes.back();
+        node.config = json::parse(readText(row, 5)).dump();
+        const auto legacy = readInteger(row, 8);
+        if (legacy != 0 && legacy != 1) throw std::runtime_error("Invalid input layout");
+        node.legacyInputs = legacy != 0;
+        const auto defaults = json::parse(readText(row, 7));
+        if (!defaults.is_array() || defaults.size() > 256) throw std::runtime_error("Invalid input defaults");
+        for (const auto& item : defaults) {
+            if (!item.is_object() || item.size() != 2 || !item.at("slot").is_number_unsigned() ||
+                item.at("slot") > 255 || !item.at("default").is_object() ||
+                !node.inputDefaults.emplace(item.at("slot").get<unsigned>(), item.at("default").dump()).second)
+                throw std::runtime_error("Invalid or duplicate input default: " + node.id);
+        }
+        const auto bindings = json::parse(readText(row, 6));
+        if (!json::parse(node.config).is_object() || !bindings.is_array() || bindings.size() > 512)
+            throw std::runtime_error("Invalid node configuration: " + node.id);
+        std::set<std::pair<bool, unsigned>> used;
+        for (const auto& item : bindings) {
+            if (!item.is_object() || item.size() != 4 || !item.at("slot").is_number_unsigned() ||
+                item.at("slot") > 255 || !item.at("id").is_number_unsigned() || item.at("id") == 0 ||
+                !item.at("input").is_boolean() || !item.at("project").is_boolean())
+                throw std::runtime_error("Invalid binding: " + node.id);
+            VIStoredBinding binding{item.at("input"), item.at("slot"), item.at("project"), item.at("id")};
+            if (!used.emplace(binding.input, binding.slot).second)
+                throw std::runtime_error("Duplicate binding: " + node.id);
+            node.bindings.push_back(binding);
+            if (version < 6 && node.typeKey == "System.Text" && binding.input && binding.slot >= 250)
+                node.legacyInputs = true;
+        }
     }
 }
 
@@ -484,11 +542,19 @@ void writeContents(sqlite3* database, const VIProjectSnapshot& snapshot) {
         writeRow(tasks, task.id, ++position, task.selected);
     }
     const auto nodes = prepare(database,
-        "INSERT INTO task_nodes(task_id, id, position, name, type_key) VALUES(?, ?, ?, ?, ?)");
+        "INSERT INTO task_nodes(task_id,id,position,name,type_key,config,bindings,input_defaults,legacy_inputs)"
+        " VALUES(?,?,?,?,?,?,?,?,?)");
     for (const auto& task : snapshot.project.tasks) {
         position = 0;
         for (const auto& node : task.nodes) {
-            writeRow(nodes, task.id, node.id, ++position, node.name, node.typeKey);
+            auto bindings = json::Json::array();
+            for (const auto& b : node.bindings)
+                bindings.push_back({{"input", b.input}, {"slot", b.slot}, {"project", b.project}, {"id", b.variableId}});
+            auto defaults = json::Json::array();
+            for (const auto& [slot, typed] : node.inputDefaults)
+                defaults.push_back({{"slot",slot},{"default",json::parse(typed)}});
+            writeRow(nodes, task.id, node.id, ++position, node.name, node.typeKey, node.config, bindings.dump(),
+                     defaults.dump(), node.legacyInputs);
         }
     }
     const auto variables = prepare(database,

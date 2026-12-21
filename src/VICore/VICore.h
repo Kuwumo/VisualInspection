@@ -78,6 +78,14 @@ public:
     void moveNode(std::uint64_t projectId, const std::string& taskId, const std::string& nodeId, std::size_t index);
     void removeNode(std::uint64_t projectId, const std::string& taskId, const std::string& nodeId);
     void initializeNode(std::uint64_t projectId, const std::string& taskId, const std::string& nodeId);
+    std::string nodeConfig(std::uint64_t projectId, const std::string& taskId, const std::string& nodeId) const;
+    VIInputView inputDefault(std::uint64_t projectId, const std::string& taskId, const std::string& nodeId,
+                             unsigned slot) const;
+    // typedJson is {"type": "...", "value": ...}. Empty optional clears the override.
+    void setInputDefault(std::uint64_t projectId, const std::string& taskId, const std::string& nodeId,
+                         unsigned slot, std::optional<std::string> typedJson);
+    void setNodeConfig(std::uint64_t projectId, const std::string& taskId, const std::string& nodeId,
+                       const std::string& config);
     void releaseNode(std::uint64_t projectId, const std::string& taskId, const std::string& nodeId);
     void bindNode(std::uint64_t projectId, const std::string& taskId, const std::string& nodeId,
                   const std::string& direction, std::size_t slot, VIVariableScope scope, std::uint64_t variableId);

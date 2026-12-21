@@ -20,6 +20,7 @@ class VILogger;
 #include <vector>
 
 namespace vi::core {
+namespace detail { struct VIToolbox; }
 struct VIProjectTask;
 
 // 任务独占节点和默认变量。由一个控制线程配置和启动，可从其他线程停止、等待或查询运行状态。
@@ -32,6 +33,7 @@ public:
         DestroyNode destroy = nullptr;
         std::string library;
         std::string error;
+        const detail::VIToolbox* toolbox = nullptr;
     };
     using Factories = std::map<std::string, Factory>;
 
@@ -46,7 +48,7 @@ public:
     // 返回的引用在删除节点或销毁任务前有效。配置、读取节点数据时任务应空闲。
     // 保存工程时 typeKey 必填。ID 和类型键固定，改显示名请调用 renameNode。
     const VINode& createNode(VINodeArgs args, CreateNode create, DestroyNode destroy,
-                             std::string typeKey = {});
+                             std::string typeKey = {}, const detail::VIToolbox* toolbox = nullptr);
     void removeNode(std::string_view id);
     void renameNode(std::string_view id, std::string name);
     // index 为移动后的下标，从 0 开始。缺失工厂的节点也计入顺序和数量。
@@ -62,6 +64,7 @@ public:
         std::string name;
         std::string typeKey;
         NodeState state = NodeState::Missing;
+        bool legacyInputs = false;
     };
     struct BindingView {
         bool input = true;
@@ -74,6 +77,12 @@ public:
     NodeView nodeView(std::string_view id) const;
     std::vector<BindingView> bindings(std::string_view id) const;
     void initializeNode(std::string_view id);
+    void setProjectDirectory(const std::string& directory);
+    std::string nodeConfig(std::string_view id) const;
+    const VIProjectNode& definition(std::string_view id) const;
+    void setInputDefault(std::string_view id, unsigned slot, const std::string& typedJson);
+    const VIVariant* effectiveInput(std::string_view id, unsigned slot) const;
+    void setNodeConfig(std::string_view id, std::string config);
     void releaseNode(std::string_view id);
     void setLogger(vi::log::VILogger* logger) noexcept;
 
@@ -97,9 +106,10 @@ private:
     void attachNodes(std::function<VIProjectTask&()> record, bool& dirty, const Factories& factories);
     void requireIdle() const;
     void validateBinding(const VIVariant* variable) const;
+    void updateBinding(std::string_view id, bool input, std::size_t slot, VIVariant* variable);
     void unbind(const VIVariant& variable) noexcept;
     struct Impl;
-    const VIVariableManager* projectVariables_ = nullptr;
+    VIVariableManager* projectVariables_ = nullptr;
     // 先销毁节点，再销毁其引用的变量。
     VIVariableManager variables_;
     std::unique_ptr<Impl> impl_;

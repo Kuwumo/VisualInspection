@@ -24,5 +24,10 @@ struct VIBASE_EXPORT VINodeArgs {
     // 借用调用方提供的日志对象和上下文。
     vi::log::VILogger* logger = nullptr;
     void* userContext = nullptr;
+
+    // UTF-8 JSON 配置。工程另存后，运行前更新文件所在目录。
+    std::string config = "{}";
+    std::string projectDirectory;
+    bool legacyInputs = false;
 };
 }

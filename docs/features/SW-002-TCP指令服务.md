@@ -2,7 +2,7 @@
 
 状态：已确认（2026-12-18，按用户指示实现本协议，并采用独立协议模块与日志注入）。工程文件沿用 [SW-001](SW-001-工程存储.md) 和 [VIPR v4](../VIProjectStorage.md)。
 
-共 57 条指令：系统 4 条、工程及元数据 13 条、任务 9 条、节点及绑定 12 条、变量 8 条、执行控制 7 条、日志 4 条。第 2–9 节给出请求、回复和字段约束；首次联调按第 10 节的顺序发送。
+共 62 条指令，包括系统 4 条、工程及元数据 13 条、任务 9 条、节点配置及绑定 17 条、变量 8 条、执行控制 7 条、日志 4 条。首次联调按第 10 节的顺序发送。
 
 ## 1. 目标与边界
 
@@ -193,7 +193,13 @@
 
 ### 6.2 绑定与解绑
 
-`direction` 为 `input` 或 `output`。`variable` 必须是第 7 节定义的作用域加 `variableId`。只允许当前工程或本任务的顶层变量，跨任务引用报 `INVALID_BINDING`，失败保留原绑定。`node.bind` 可覆盖原槽位，`node.unbind` 恢复默认 `Unknown`。`node.bindings` 仅列出已绑定槽位；删除变量自动解除所有相应绑定。绑定不入库，重开后需重新绑定。
+输入默认值通过 `node.default.get`、`node.default.set` 和 `node.default.clear` 读写。三者都需要 projectId、taskId、nodeId、slot，设置还需 type 和 value。get 返回 source、instanceDefault 和有效值，未设置时省略 type 和 value。运行时拒绝访问。详见 [SW-004](SW-004-系统工具-文本工具.md)。
+
+新文本节点直接绑定数据槽位后即可执行。若 node.get 或 node.list 返回 legacyInputs=true，应按旧布局显示 250～255 号数据槽位，并提示 warning。
+
+`direction` 为 `input` 或 `output`。`variable` 必须是第 7 节定义的作用域加 `variableId`。只允许当前工程或本任务的顶层变量，跨任务引用报 `INVALID_BINDING`，失败保留原绑定。`node.bind` 可覆盖原槽位，`node.unbind` 恢复默认 `Unknown`。`node.bindings` 仅列出已绑定槽位。删除变量自动解除所有相应绑定。VIPR v5 保存并恢复绑定。多类型槽位返回 `acceptedTypes` 数组，单类型仍返回 `type`。
+
+空闲时可调用 `node.config.set`，参数为 `projectId`、`taskId`、`nodeId` 和 JSON 对象 `config`，整体替换节点配置。失败保留上一次配置。`node.config.get` 使用前三个参数，返回 `result.config`。示例见 [SW-004](SW-004-系统工具-文本工具.md)。
 
 ```jsonl
 {"v":1,"id":"b1","cmd":"node.bind","params":{"projectId":"1","taskId":"inspect","nodeId":"check","direction":"input","slot":0,"variable":{"scope":"task","taskId":"inspect","variableId":"1"}}}

@@ -105,8 +105,32 @@ void startup() {
             std::filesystem::copy_file(file.path(), work / file.path().filename());
     const auto catalog = work / "toolbox.viconf";
     std::filesystem::copy_file(DEFAULT_TOOLBOX, catalog);
+    const auto textDll = std::filesystem::path("Tools/System/VIText.dll");
+    std::filesystem::create_directories((work / textDll).parent_path());
+    std::filesystem::copy_file(original.parent_path() / textDll, work / textDll);
     auto process = startServer(work, executable);
     check(contains(tcpExchange("{\"v\":1,\"id\":\"s1\",\"cmd\":\"system.ping\",\"params\":{}}"), "\"pong\":true"), "V1 ping");
+    try {
+        for (const auto* request : {
+            R"({"v":1,"id":"a","cmd":"project.create","params":{"name":"text"}})",
+            R"({"v":1,"id":"b","cmd":"task.create","params":{"projectId":"1","taskId":"t"}})",
+            R"({"v":1,"id":"c","cmd":"node.create","params":{"projectId":"1","taskId":"t","nodeId":"n","typeKey":"System.Text"}})",
+            R"({"v":1,"id":"d","cmd":"node.default.set","params":{"projectId":"1","taskId":"t","nodeId":"n","slot":1,"type":"String","value":"default"}})",
+            R"({"v":1,"id":"e","cmd":"variable.create","params":{"projectId":"1","scope":"project","name":"width","type":"Int32","value":42}})",
+            R"({"v":1,"id":"f","cmd":"node.bind","params":{"projectId":"1","taskId":"t","nodeId":"n","direction":"input","slot":1,"variable":{"scope":"project","variableId":"1"}}})",
+            R"({"v":1,"id":"g","cmd":"project.saveAs","params":{"projectId":"1","path":"text.vipro"}})",
+            R"({"v":1,"id":"h","cmd":"task.run","params":{"projectId":"1","taskId":"t","mode":"once"}})"}) {
+            auto reply = tcpExchange(request);
+            check(contains(reply, "\"ok\":true"), reply.c_str());
+        }
+        check(contains(tcpExchange(R"({"v":1,"id":"i","cmd":"run.wait","params":{"runId":"1","timeoutMs":3000}})"),
+                       "succeeded"), "text TCP run");
+        std::ifstream result(work / "projects/Output/result.txt", std::ios::binary);
+        check(std::string(std::istreambuf_iterator<char>(result), {}) == "42\r\n", "text TCP output");
+    } catch (...) {
+        stopServer(process);
+        throw;
+    }
 
     SOCKET first = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     sockaddr_in address{};

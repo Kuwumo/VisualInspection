@@ -4,6 +4,7 @@
 #include "VICore.h"
 #include "VIToolbox.h"
 #include "VIPluginManager.h"
+#include "VIBase/VIJson.h"
 #include "VIBase/VIBaseLog.h"
 #include "VIBase/VINode.h"
 #include "VIBase/VIVariant.h"
@@ -305,6 +306,10 @@ struct VICore::Impl {
         if (failure) {
             run.state = "failed";
             run.error = VIError{"RUN_FAILED", "执行失败", {}};
+            try { std::rethrow_exception(failure); }
+            catch (const std::exception& e) {
+                if (detail::isValidUtf8(e.what())) run.error->details["reason"] = e.what();
+            } catch (...) {}
             if (run.taskId) {
                 run.error->details["taskId"] = *run.taskId;
             }
@@ -410,6 +415,7 @@ struct VICore::Impl {
         }
         std::size_t nodes = 0;
         for (auto* task : selected) {
+            task->setProjectDirectory(manager.path(projectId).parent_path().u8string());
             if (nodeId) {
                 const auto view = task->nodeView(*nodeId);
                 if (view.state == VITask::NodeState::Missing) {
@@ -546,7 +552,11 @@ std::uint64_t VICore::createProject(std::string name) {
 std::uint64_t VICore::openProject(const std::filesystem::path& path) {
     impl_->requireEditable();
     try {
-        impl_->manager.openProject(path, [this](const auto& key) { return impl_->resolve(key); });
+        impl_->manager.openProject(path, [this](const auto& key) {
+            auto factory = impl_->resolve(key);
+            if (impl_->toolbox) factory.toolbox = &*impl_->toolbox;
+            return factory;
+        });
     } catch (const std::exception& error) {
         auto mapped = mapException(error);
         if (mapped.code == "INTERNAL_ERROR" || mapped.code == "INVALID_PARAMS") {
@@ -805,8 +815,14 @@ std::string VICore::createNode(std::uint64_t projectId, const std::string& taskI
     args.id = nodeId;
     args.name = std::move(name);
     args.logger = impl_->logger;
+    if (typeKey == "System.Text") {
+        const auto& inputs = impl_->requireToolbox().find(typeKey)->inputs;
+        args.legacyInputs = std::none_of(inputs.begin(), inputs.end(), [](const auto& s) {
+            return s.slot == 250 && s.role == "option";
+        });
+    }
     try {
-        project.task(taskId).createNode(std::move(args), factory.create, factory.destroy, typeKey);
+        project.task(taskId).createNode(std::move(args), factory.create, factory.destroy, typeKey, &impl_->requireToolbox());
         return stateName(project.task(taskId).nodeView(nodeId).state);
     } catch (const VIFault&) {
         throw;
@@ -837,7 +853,8 @@ std::vector<VINodeView> VICore::listNodes(std::uint64_t projectId, const std::st
     std::vector<VINodeView> result;
     const auto views = task.nodeViews();
     for (std::size_t index = 0; index < views.size(); ++index) {
-        result.push_back({views[index].id, index, views[index].typeKey, views[index].name, stateName(views[index].state)});
+        result.push_back({views[index].id, index, views[index].typeKey, views[index].name,
+                          stateName(views[index].state), views[index].legacyInputs});
     }
     return result;
 }
@@ -909,6 +926,73 @@ void VICore::releaseNode(std::uint64_t projectId, const std::string& taskId, con
     }
 }
 
+namespace {
+void validateInput(const detail::VIToolbox& box, const VIProjectNode& record, unsigned slot) {
+    const auto* definition = box.find(record.typeKey);
+    if (!definition) fail("MISSING_FACTORY", "工具箱未声明该节点");
+    if (std::none_of(definition->inputs.begin(), definition->inputs.end(),
+                     [&](const auto& input) { return input.slot == slot; }))
+        fail("INVALID_PARAMS", "输入槽位未定义", {{"slot", std::to_string(slot)}});
+}
+}
+
+VIInputView VICore::inputDefault(std::uint64_t projectId, const std::string& taskId, const std::string& nodeId,
+                                 unsigned slot) const {
+    impl_->requireEditable();
+    auto& project = impl_->requireProject(projectId, false);
+    try {
+        const auto& task = project.task(taskId);
+        const auto& record = task.definition(nodeId);
+        validateInput(impl_->requireToolbox(), record, slot);
+        VIInputView view;
+        if (auto it = record.inputDefaults.find(slot); it != record.inputDefaults.end())
+            view.instanceDefaultJson = it->second;
+        const auto* value = task.effectiveInput(nodeId, slot);
+        if (value && value->type() != VITypeId::Unknown) {
+            view.effective = fromVariant(*value);
+            if (value->isProjectVariable() || value->isTaskVariable()) view.source = "variable";
+            else view.source = view.instanceDefaultJson.empty() ? "toolbox" : "instance";
+        } else view.source = "unset";
+        return view;
+    } catch (const VIFault&) { throw; }
+    catch (const std::exception& e) { throw VIFault(mapException(e)); }
+}
+
+void VICore::setInputDefault(std::uint64_t projectId, const std::string& taskId, const std::string& nodeId,
+                            unsigned slot, std::optional<std::string> typedJson) {
+    auto& project = impl_->requireProject(projectId, true);
+    try {
+        auto& task = project.task(taskId);
+        validateInput(impl_->requireToolbox(), task.definition(nodeId), slot);
+        task.setInputDefault(nodeId, slot, typedJson ? json::parse(*typedJson).dump() : std::string{});
+    } catch (const VIFault&) { throw; }
+    catch (const std::exception& e) {
+        auto mapped = mapException(e);
+        if (mapped.code == "NOT_FOUND" || mapped.code == "MISSING_FACTORY") throw VIFault(std::move(mapped));
+        fail("INVALID_PARAMS", "输入默认值无效", {{"slot",std::to_string(slot)},{"reason",e.what()}});
+    }
+}
+
+std::string VICore::nodeConfig(std::uint64_t projectId, const std::string& taskId, const std::string& nodeId) const {
+    auto& project = impl_->requireProject(projectId, false);
+    try { return project.task(taskId).nodeConfig(nodeId); }
+    catch (const std::exception& e) { throw VIFault(mapException(e)); }
+}
+
+void VICore::setNodeConfig(std::uint64_t projectId, const std::string& taskId, const std::string& nodeId,
+                           const std::string& config) {
+    auto& project = impl_->requireProject(projectId, true);
+    try {
+        auto parsed = json::parse(config);
+        if (!parsed.is_object()) throw std::invalid_argument("Expected a JSON object");
+        project.task(taskId).setNodeConfig(nodeId, parsed.dump());
+    } catch (const std::exception& e) {
+        auto mapped = mapException(e);
+        if (mapped.code == "NOT_FOUND" || mapped.code == "MISSING_FACTORY") throw VIFault(std::move(mapped));
+        fail("INVALID_PARAMS", "节点配置无效", {{"reason", e.what()}});
+    }
+}
+
 void VICore::bindNode(std::uint64_t projectId, const std::string& taskId, const std::string& nodeId,
                       const std::string& direction, std::size_t slot, VIVariableScope scope, std::uint64_t variableId) {
     const auto& box = impl_->requireToolbox();
@@ -922,11 +1006,7 @@ void VICore::bindNode(std::uint64_t projectId, const std::string& taskId, const 
         const auto* definition = box.find(view.typeKey);
         if (!definition) fail("MISSING_FACTORY", "工具箱未声明该节点");
         if (direction != "input" && direction != "output") fail("INVALID_PARAMS", "绑定方向无效");
-        const auto& slots = direction == "input" ? definition->inputs : definition->outputs;
-        const auto* type = box.find(variable->type());
-        if (!type || std::none_of(slots.begin(), slots.end(), [&](const auto& item) {
-                return item.slot == slot && item.type == type->type;
-            })) {
+        if (!box.accepts(view.typeKey, direction == "input", slot, variable->type(), view.legacyInputs)) {
             fail("INVALID_BINDING", "槽位未定义或变量类型不匹配");
         }
         if (direction == "input") {

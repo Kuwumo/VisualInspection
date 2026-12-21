@@ -89,6 +89,26 @@ INSERT INTO variable_types (type_id, name, category) VALUES
     (101, 'Struct', 2),
     (102, 'Enum', 2);
 
+INSERT INTO node_groups VALUES ('System','系统工具',1);
+WITH RECURSIVE slots(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM slots WHERE i<249)
+INSERT INTO nodes(type_key,group_id,name,position,library,version,inputs,outputs)
+SELECT 'System.Text','System','文本工具',1,'System/VIText.dll','2.0.0',
+    '[{"slot":0,"name":"文件路径","role":"option","type":"String","required":true,"defaultValue":"Output/result.txt"},' ||
+    group_concat('{"slot":'||i||',"name":"数据'||i||'","role":"data","required":false,"acceptedTypes":["Int8","UInt8","Int16","UInt16","Int32","UInt32","Int64","UInt64","Float","Double","Bool","String"]}') ||
+    ',{"slot":250,"name":"分隔符","role":"option","type":"String","required":false,"defaultValue":","},
+      {"slot":251,"name":"追加写入","role":"option","type":"Bool","required":false,"defaultValue":true},
+      {"slot":252,"name":"自动换行","role":"option","type":"Bool","required":false,"defaultValue":true},
+      {"slot":253,"name":"自动创建目录","role":"option","type":"Bool","required":false,"defaultValue":true},
+      {"slot":254,"name":"自动创建文件","role":"option","type":"Bool","required":false,"defaultValue":true},
+      {"slot":255,"name":"换行符","role":"option","type":"String","required":false,"defaultValue":"CRLF"}]',
+    '[{"slot":0,"name":"Success","type":"Bool","required":false},
+      {"slot":1,"name":"Text","type":"String","required":false},
+      {"slot":2,"name":"FilePath","type":"String","required":false},
+      {"slot":3,"name":"BytesWritten","type":"UInt64","required":false},
+      {"slot":4,"name":"ErrorCode","type":"Int32","required":false},
+      {"slot":5,"name":"ErrorMessage","type":"String","required":false}]'
+FROM slots;
+
 INSERT INTO settings (key, value) VALUES
     ('runtime_version', '@CORE_VERSION@'),
     ('listen_host', '127.0.0.1'),

@@ -842,8 +842,13 @@ struct VIProtocol::Impl {
     }
 
     Json nodeJson(const vi::core::VINodeView& node) {
-        return Json{{"nodeId", node.nodeId}, {"index", node.index}, {"typeKey", node.typeKey},
+        Json result{{"nodeId", node.nodeId}, {"index", node.index}, {"typeKey", node.typeKey},
                     {"name", node.name}, {"state", node.state}};
+        if (node.legacyInputs) {
+            result["legacyInputs"] = true;
+            result["warning"] = "旧版文本布局，输入 250～255 仍为数据槽位";
+        }
+        return result;
     }
 
     std::optional<Json> nodeCommand(const std::string& cmd, const Json& params) {
@@ -852,8 +857,12 @@ struct VIProtocol::Impl {
             auto encodeSlots = [](const auto& slots) {
                 Json result = Json::array();
                 for (const auto& slot : slots) {
-                    result.push_back(Json{{"slot", slot.slot}, {"name", slot.name},
-                                          {"type", slot.type}, {"required", slot.required}});
+                    Json entry{{"slot", slot.slot}, {"name", slot.name}, {"required", slot.required}};
+                    if (slot.acceptedTypes.empty()) entry["type"] = slot.type;
+                    else entry["acceptedTypes"] = slot.acceptedTypes;
+                    if (!slot.role.empty()) entry["role"] = slot.role;
+                    if (!slot.defaultJson.empty()) entry["defaultValue"] = vi::json::parse(slot.defaultJson);
+                    result.push_back(std::move(entry));
                 }
                 return result;
             };
@@ -885,6 +894,48 @@ struct VIProtocol::Impl {
         if (cmd == "node.get") {
             rejectUnknown(params, {"projectId", "taskId", "nodeId"});
             return nodeJson(core.node(projectId(params), requireString(params, "taskId"), requireString(params, "nodeId")));
+        }
+        if (cmd == "node.default.get" || cmd == "node.default.set" || cmd == "node.default.clear") {
+            const bool set = cmd == "node.default.set";
+            if (set) rejectUnknown(params, {"projectId","taskId","nodeId","slot","type","value"});
+            else rejectUnknown(params, {"projectId","taskId","nodeId","slot"});
+            const auto id = projectId(params);
+            const auto task = requireString(params, "taskId");
+            const auto node = requireString(params, "nodeId");
+            const auto index = parseIndex(params, "slot");
+            if (index < 0 || index > 255)
+                throw vi::core::VIFault({"INVALID_PARAMS", "输入槽位必须在 0 到 255 之间", {}});
+            const auto slot = static_cast<unsigned>(index);
+            if (cmd != "node.default.get") {
+                std::optional<std::string> typed;
+                if (set) {
+                    if (!params.contains("value")) throw vi::core::VIFault({"INVALID_PARAMS", "缺少 value", {}});
+                    typed = Json{{"type",requireString(params,"type")},{"value",params.at("value")}}.dump();
+                }
+                core.setInputDefault(id, task, node, slot, std::move(typed));
+                return Json::object();
+            }
+            const auto view = core.inputDefault(id, task, node, slot);
+            Json result{{"slot",slot},{"source",view.source},{"instanceDefault",nullptr}};
+            if (!view.instanceDefaultJson.empty()) result["instanceDefault"] = vi::json::parse(view.instanceDefaultJson);
+            if (view.source != "unset") {
+                result["type"] = typeName(view.effective.type);
+                result["value"] = encodeValue(view.effective);
+            }
+            return result;
+        }
+        if (cmd == "node.config.get") {
+            rejectUnknown(params, {"projectId", "taskId", "nodeId"});
+            return Json{{"config", vi::json::parse(core.nodeConfig(projectId(params), requireString(params, "taskId"),
+                                                                  requireString(params, "nodeId")))}};
+        }
+        if (cmd == "node.config.set") {
+            rejectUnknown(params, {"projectId", "taskId", "nodeId", "config"});
+            if (!params.contains("config") || !params.at("config").is_object())
+                throw vi::core::VIFault({"INVALID_PARAMS", "config 必须是对象", {}});
+            core.setNodeConfig(projectId(params), requireString(params, "taskId"), requireString(params, "nodeId"),
+                               params.at("config").dump());
+            return Json::object();
         }
         if (cmd == "node.rename") {
             rejectUnknown(params, {"projectId", "taskId", "nodeId", "name"});

@@ -75,7 +75,7 @@ vi::core::VICore core;
 
 `VIProjectRuntime::variables()` 管理工程共享变量，`VITask::variables()` 管理任务私有变量。每个作用域内名称非空且唯一，ID 从 1 开始递增。可以用 `find(id)` 或 `find(name)` 查询，找不到时返回 `nullptr`。`list()` 按创建顺序返回只读指针。
 
-[`.vipro` 工程文件](docs/VIProjectStorage.md) 保存工程基础信息、任务、节点定义和变量，不保存节点参数和输入输出绑定。恢复节点时按稳定的类型键解析工具箱插件或宿主工厂。缺少工厂时可通过 `VICore::missingNodes()` 查询，节点定义仍可保存。
+[`.vipro` 工程文件](docs/VIProjectStorage.md) 从 v5 起保存节点配置和输入输出绑定，v6 增加节点输入默认值和旧布局标记。v4、v5 工程仍可读取，保存时升级至 v6。旧版程序无法读取升级后的文件。缺少工厂时可通过 `VICore::missingNodes()` 查询，节点定义及配置仍可保存。
 
 普通变量保存当前值。`create()` 第四个参数传 `true` 可创建临时变量：`setValue()` 修改运行值，`setInitialValue()` 修改下次打开工程时使用的初值。保存时工程必须空闲。
 
@@ -136,4 +136,4 @@ TCP 请求、回复和工具箱槽位统一使用 [nlohmann/json v3.12.0](https:
 
 构建 VisualInspection 时会在程序旁生成 `toolbox.viconf`。部署时将它与可执行文件放在同一目录。VICore 0.0.3.0 启动时只读加载该文件，缺失、损坏或版本不匹配会导致启动失败。默认监听 127.0.0.1:7777，工程目录 projects 和日志配置 vilog.conf 相对于工作目录解析。
 
-默认工具箱含 17 种变量类型，未预装算法。Windows 下，工具箱 v2 可用 `library` 指定相对程序目录下 `Tools/` 的 DLL 路径。查询 `node.types` 不加载插件，创建或恢复节点时按需加载。未指定 DLL 的工具仍使用宿主注册的工厂。详见[插件接入](docs/features/SW-005-工具箱动态库插件管理.md)、[存储格式](docs/VIToolboxStorage.md)和[协议示例](docs/features/SW-002-TCP指令服务.md)。
+默认工具箱含 17 种变量类型和[系统工具／文本工具](docs/features/SW-004-系统工具-文本工具.md)。Windows 构建将 `VIText.dll` 放入程序旁的 `Tools/System/`。查询 `node.types` 不加载插件，创建或恢复节点时按需加载。未指定 DLL 的工具仍使用宿主注册的工厂。详见[插件接入](docs/features/SW-005-工具箱动态库插件管理.md)、[存储格式](docs/VIToolboxStorage.md)和[协议示例](docs/features/SW-002-TCP指令服务.md)。

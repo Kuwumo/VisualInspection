@@ -3,6 +3,8 @@
 
 #include "VITask.h"
 #include "VIProject.h"
+#include "VIToolbox.h"
+#include "VIBase/VIJson.h"
 
 #include <algorithm>
 #include <array>
@@ -55,6 +57,9 @@ struct TaskNode {
     VINodeArgs args;
     Slots<VINode::inputCount> inputs;
     Slots<VINode::outputCount> outputs;
+    const detail::VIToolbox* toolbox = nullptr;
+    using Defaults = std::map<unsigned, std::unique_ptr<VIVariant>>;
+    Defaults fallback;
     enum class State { Released, Pending, Initialized };
     State state = State::Released;
     std::unique_ptr<VINode, VITask::DestroyNode> node;
@@ -67,6 +72,36 @@ struct TaskNode {
         node->setNodeArg(&args);
         node->setInputs(inputs.pointers);
         node->setOutputs(outputs.pointers);
+    }
+
+    // Keep real bindings separate so defaults never appear in node.bindings.
+    void refreshInputs() noexcept {
+        auto effective = inputs.pointers;
+        for (const auto& [slot, value] : fallback)
+            if (effective[slot]->type() == VITypeId::Unknown) effective[slot] = value.get();
+        node->setInputs(effective);
+    }
+
+    Defaults makeDefaults(const VIProjectNode& record) const {
+        Defaults values;
+        if (!toolbox) return values;
+        const auto* definition = toolbox->find(record.typeKey);
+        const bool legacy = record.usesLegacyInputs();
+        if (definition && !legacy) {
+            for (const auto& input : definition->inputs) {
+                if (input.defaultJson.empty() || record.inputDefaults.count(input.slot)) continue;
+                auto typed = json::Json{{"type",input.type},{"value",json::parse(input.defaultJson)}};
+                values[input.slot] = toolbox->inputDefault(record.typeKey, input.slot, typed.dump(), false);
+            }
+        }
+        for (const auto& [slot, typed] : record.inputDefaults)
+            values[slot] = toolbox->inputDefault(record.typeKey, slot, typed, legacy);
+        return values;
+    }
+
+    void applyDefaults(Defaults values) {
+        fallback.swap(values);
+        refreshInputs();
     }
 
     void initialize() {
@@ -97,7 +132,8 @@ struct TaskNode {
         auto* target = variable ? variable : &group.defaults[index];
         if (target != slot) {
             slot = target;
-            (node.get()->*setter)(group.pointers);
+            if (&group == &inputs) refreshInputs();
+            else (node.get()->*setter)(group.pointers);
         }
     }
 };
@@ -200,13 +236,21 @@ void VITask::requireIdle() const {
 }
 
 void VITask::unbind(const VIVariant& variable) noexcept {
+    if (impl_->record) {
+        for (auto& node : impl_->record().nodes) {
+            auto& list = node.bindings;
+            list.erase(std::remove_if(list.begin(), list.end(), [&](const auto& b) {
+                return b.project == variable.isProjectVariable() && b.variableId == variable.id();
+            }), list.end());
+        }
+    }
     for (auto& item : impl_->nodes) {
         auto& entry = item.instance;
         if (!entry) {
             continue;
         }
         if (entry->inputs.unbind(variable)) {
-            entry->node->setInputs(entry->inputs.pointers);
+            entry->refreshInputs();
         }
         if (entry->outputs.unbind(variable)) {
             entry->node->setOutputs(entry->outputs.pointers);
@@ -240,9 +284,24 @@ void VITask::attachNodes(std::function<VIProjectTask&()> record, bool& dirty, co
             VINodeArgs args;
             args.id = definition.id;
             args.name = definition.name;
+            args.config = definition.config;
+            args.legacyInputs = definition.legacyInputs;
             args.logger = impl_->logger;
             try {
                 entry.instance = std::make_unique<TaskNode>(std::move(args), factory.create, factory.destroy);
+                auto& instance = *entry.instance;
+                instance.toolbox = factory.toolbox;
+                instance.applyDefaults(instance.makeDefaults(definition));
+                const bool legacy = definition.usesLegacyInputs();
+                for (const auto& b : definition.bindings) {
+                    auto* owner = b.project ? projectVariables_ : &variables_;
+                    auto* variable = owner ? owner->find(b.variableId) : nullptr;
+                    if (!variable || (factory.toolbox && !factory.toolbox->accepts(definition.typeKey, b.input,
+                                                                                   b.slot, variable->type(), legacy)))
+                        throw std::runtime_error("Invalid stored binding: " + definition.id);
+                    if (b.input) instance.bind(instance.inputs, b.slot, variable, &VINode::setInputs);
+                    else instance.bind(instance.outputs, b.slot, variable, &VINode::setOutputs);
+                }
             } catch (const FactoryFailure& e) {
                 if (factory.library.empty()) throw;
                 entry.error = factory.library + ": " + e.what();
@@ -261,7 +320,7 @@ void VITask::attachNodes(std::function<VIProjectTask&()> record, bool& dirty, co
 }
 
 const VINode& VITask::createNode(VINodeArgs args, CreateNode create, DestroyNode destroy,
-                                 std::string typeKey) {
+                                 std::string typeKey, const detail::VIToolbox* toolbox) {
     requireIdle();
     if (!create || !destroy || args.id.empty() || impl_->find(args.id) != impl_->nodes.end()) {
         throw std::invalid_argument("Expected a unique node ID and a factory/destructor pair");
@@ -274,7 +333,11 @@ const VINode& VITask::createNode(VINodeArgs args, CreateNode create, DestroyNode
     auto& entry = impl_->nodes.back();
     if (impl_->record) {
         try {
-            impl_->record().nodes.push_back({entry.id, entry.instance->args.name, entry.typeKey});
+            VIProjectNode record{entry.id, entry.instance->args.name, entry.typeKey, entry.instance->args.config};
+            record.legacyInputs = entry.instance->args.legacyInputs;
+            entry.instance->toolbox = toolbox;
+            entry.instance->applyDefaults(entry.instance->makeDefaults(record));
+            impl_->record().nodes.push_back(std::move(record));
         } catch (...) {
             impl_->nodes.pop_back();
             throw;
@@ -360,16 +423,38 @@ void VITask::validateBinding(const VIVariant* variable) const {
     throw std::invalid_argument("Bind a variable owned by this task or its project");
 }
 
+void VITask::updateBinding(std::string_view id, bool input, std::size_t slot, VIVariant* variable) {
+    if (!impl_->record) return;
+    auto& bindings = impl_->record().nodes.at(impl_->requireNode(id) - impl_->nodes.begin()).bindings;
+    auto it = std::find_if(bindings.begin(), bindings.end(), [&](const auto& b) {
+        return b.input == input && b.slot == slot;
+    });
+    if (!variable) {
+        if (it == bindings.end()) return;
+        bindings.erase(it);
+    } else {
+        VIStoredBinding b{input, static_cast<unsigned>(slot), variable->isProjectVariable(), variable->id()};
+        if (it == bindings.end()) bindings.push_back(b);
+        else {
+            if (it->project == b.project && it->variableId == b.variableId) return;
+            *it = b;
+        }
+    }
+    *impl_->dirty = true;
+}
+
 void VITask::bindInput(std::string_view id, std::size_t index, VIVariant* variable) {
     validateBinding(variable);
     auto& entry = impl_->requireNode(id)->requireInstance(this->id());
     entry.bind(entry.inputs, index, variable, &VINode::setInputs);
+    updateBinding(id, true, index, variable);
 }
 
 void VITask::bindOutput(std::string_view id, std::size_t index, VIVariant* variable) {
     validateBinding(variable);
     auto& entry = impl_->requireNode(id)->requireInstance(this->id());
     entry.bind(entry.outputs, index, variable, &VINode::setOutputs);
+    updateBinding(id, false, index, variable);
 }
 
 std::vector<VITask::NodeView> VITask::nodeViews() const {
@@ -394,6 +479,7 @@ std::vector<VITask::NodeView> VITask::nodeViews() const {
             for (const auto& node : nodes) {
                 if (node.id == entry.id) {
                     view.name = node.name;
+                    view.legacyInputs = node.usesLegacyInputs();
                     break;
                 }
             }
@@ -433,6 +519,81 @@ std::vector<VITask::BindingView> VITask::bindings(std::string_view id) const {
     collect(entry.inputs, true);
     collect(entry.outputs, false);
     return result;
+}
+
+void VITask::setProjectDirectory(const std::string& directory) {
+    requireIdle();
+    for (auto& entry : impl_->nodes)
+        if (entry.instance) entry.instance->args.projectDirectory = directory;
+}
+
+std::string VITask::nodeConfig(std::string_view id) const {
+    auto entry = impl_->requireNode(id);
+    if (impl_->record) return impl_->record().nodes.at(entry - impl_->nodes.begin()).config;
+    return entry->requireInstance(this->id()).args.config;
+}
+
+const VIProjectNode& VITask::definition(std::string_view id) const {
+    if (!impl_->record) throw std::logic_error("Expected a project node");
+    return impl_->record().nodes.at(impl_->requireNode(id) - impl_->nodes.begin());
+}
+
+const VIVariant* VITask::effectiveInput(std::string_view id, unsigned slot) const {
+    requireIdle();
+    return impl_->requireNode(id)->requireInstance(this->id()).node->getInput(slot);
+}
+
+void VITask::setInputDefault(std::string_view id, unsigned slot, const std::string& typedJson) {
+    requireIdle();
+    auto entry = impl_->requireNode(id);
+    auto& instance = entry->requireInstance(this->id());
+    auto current = definition(id);
+    if (typedJson.empty()) current.inputDefaults.erase(slot);
+    else current.inputDefaults[slot] = typedJson;
+    auto& record = impl_->record().nodes.at(entry - impl_->nodes.begin());
+    if (record.inputDefaults == current.inputDefaults) return;
+    instance.applyDefaults(instance.makeDefaults(current));
+    record.inputDefaults.swap(current.inputDefaults);
+    *impl_->dirty = true;
+}
+
+void VITask::setNodeConfig(std::string_view id, std::string config) {
+    requireIdle();
+    auto entry = impl_->requireNode(id);
+    auto& instance = entry->requireInstance(this->id());
+    if (instance.args.config == config) return;
+    auto saved = config;
+    TaskNode::Defaults next;
+    if (impl_->record) {
+        auto record = definition(id);
+        if (record.typeKey == "System.Text" && !record.legacyInputs &&
+            (record.config == "{}") != (config == "{}")) {
+            for (const auto& b : record.bindings)
+                if (b.input && b.slot >= 250) throw std::invalid_argument("Unbind slots 250..255 before changing layout");
+            if (!record.inputDefaults.empty() && record.inputDefaults.rbegin()->first >= 250)
+                throw std::invalid_argument("Clear defaults 250..255 before changing layout");
+        }
+        record.config = config;
+        next = instance.makeDefaults(record);
+    }
+    const auto oldState = instance.state;
+    instance.release();
+    instance.args.config.swap(config);
+    next.swap(instance.fallback);
+    instance.refreshInputs();
+    try {
+        instance.initialize();
+    } catch (...) {
+        try { instance.release(); } catch (...) {}
+        instance.args.config.swap(config);
+        instance.applyDefaults(std::move(next));
+        if (oldState != TaskNode::State::Released) instance.tryInitialize();
+        throw;
+    }
+    if (impl_->record) {
+        impl_->record().nodes.at(entry - impl_->nodes.begin()).config.swap(saved);
+        *impl_->dirty = true;
+    }
 }
 
 void VITask::initializeNode(std::string_view id) {

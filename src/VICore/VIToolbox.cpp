@@ -1,5 +1,8 @@
 #include "VIToolbox.h"
 #include "VIPluginManager.h"
+#include "VIVariableManager.h"
+#include <cmath>
+#include <limits>
 #include "VIBase/VIJson.h"
 #include <sqlite3.h>
 #include <algorithm>
@@ -120,22 +123,86 @@ void readVariables(sqlite3* db, VIToolbox& box) {
     require(!box.variables.empty(), "Empty variable_types");
 }
 
-std::vector<VISlotView> readSlots(const std::string& text, const VIToolbox& box) {
+template<class T>
+T integerDefault(const json::Json& value) {
+    if constexpr (sizeof(T) == 8) {
+        auto s = value.get<std::string>();
+        T n{};
+        auto result = std::from_chars(s.data(), s.data()+s.size(), n);
+        require(result.ec == std::errc{} && std::to_string(n) == s, "Invalid 64-bit default");
+        return n;
+    }
+    require(value.is_number_integer() && value.get<double>() >= (std::numeric_limits<T>::min)() &&
+            value.get<double>() <= (std::numeric_limits<T>::max)(), "Integer default out of range");
+    return value.get<T>();
+}
+
+VIVariableManager::Value scalarDefault(VITypeId type, const json::Json& value) {
+    switch (type) {
+    case VITypeId::Bool:
+        require(value.is_boolean(), "Expected Bool default");
+        return value.get<bool>();
+    case VITypeId::String: return value.get<std::string>();
+    case VITypeId::Int8: return integerDefault<std::int8_t>(value);
+    case VITypeId::UInt8: return integerDefault<std::uint8_t>(value);
+    case VITypeId::Int16: return integerDefault<std::int16_t>(value);
+    case VITypeId::UInt16: return integerDefault<std::uint16_t>(value);
+    case VITypeId::Int32: return integerDefault<std::int32_t>(value);
+    case VITypeId::UInt32: return integerDefault<std::uint32_t>(value);
+    case VITypeId::Int64: return integerDefault<std::int64_t>(value);
+    case VITypeId::UInt64: return integerDefault<std::uint64_t>(value);
+    case VITypeId::Float:
+        require(value.is_number() && std::isfinite(value.get<float>()), "Invalid Float default");
+        return value.get<float>();
+    case VITypeId::Double:
+        require(value.is_number() && std::isfinite(value.get<double>()), "Invalid Double default");
+        return value.get<double>();
+    default: throw std::invalid_argument("Unsupported input default type");
+    }
+}
+
+std::vector<VISlotView> readSlots(const std::string& text, const VIToolbox& box, bool input) {
     auto list = json::parse(text);
     require(list.is_array() && list.size() <= 256, "Expected slot array");
     std::vector<VISlotView> slots;
     std::set<unsigned> used;
     for (const auto& item : list) {
-        require(item.is_object() && item.size() == 4 && item.at("slot").is_number_unsigned() &&
+        const auto extra = input ? item.count("role") + item.count("defaultValue") : 0;
+        require(item.is_object() && item.size() == 4 + extra && item.at("slot").is_number_unsigned() &&
                 item.at("slot") <= 255 && item.at("required").is_boolean(), "Invalid slot fields");
         auto slot = item.at("slot").get<unsigned>();
         auto name = item.at("name").get<std::string>();
-        auto type = item.at("type").get<std::string>();
+        VISlotView view{slot, name, {}, item.at("required").get<bool>()};
         require(used.insert(slot).second && !name.empty() && name.find('\0') == name.npos,
                 "Duplicate slot or invalid name");
-        require(type != "Unknown" && std::any_of(box.variables.begin(), box.variables.end(),
-                [&](const auto& v) { return type == v.type; }), "Invalid slot type: " + type);
-        slots.push_back({slot, name, type, item.at("required").get<bool>()});
+        auto validate = [&](const std::string& type) {
+            require(type != "Unknown" && std::any_of(box.variables.begin(), box.variables.end(),
+                    [&](const auto& v) { return type == v.type; }), "Invalid slot type: " + type);
+        };
+        if (item.contains("acceptedTypes")) {
+            view.acceptedTypes = item.at("acceptedTypes").get<std::vector<std::string>>();
+            std::set<std::string> unique;
+            require(!view.acceptedTypes.empty(), "Empty acceptedTypes");
+            for (const auto& type : view.acceptedTypes) {
+                validate(type);
+                require(unique.insert(type).second, "Duplicate accepted type");
+            }
+        } else {
+            view.type = item.at("type").get<std::string>();
+            validate(view.type);
+        }
+        if (item.contains("role")) {
+            view.role = item.at("role").get<std::string>();
+            require(view.role == "data" || view.role == "option", "Invalid input role");
+        }
+        if (item.contains("defaultValue")) {
+            require(!view.type.empty(), "Toolbox default needs a single type");
+            const auto& value = item.at("defaultValue");
+            for (const auto& v : box.variables)
+                if (v.type == view.type) scalarDefault(v.typeId, value);
+            view.defaultJson = value.dump();
+        }
+        slots.push_back(std::move(view));
     }
     std::sort(slots.begin(), slots.end(), [](const auto& a, const auto& b) { return a.slot < b.slot; });
     return slots;
@@ -176,13 +243,37 @@ void readGroups(sqlite3* db, VIToolbox& box, bool v2) {
                     require(libraries.insert(path).second, "Duplicate library: " + source.library);
                 }
             }
-            box.groups[i].types.push_back({key, nodes.text(2), readSlots(nodes.text(4), box),
-                                           readSlots(nodes.text(5), box)});
+            box.groups[i].types.push_back({key, nodes.text(2), readSlots(nodes.text(4), box, true),
+                                           readSlots(nodes.text(5), box, false)});
         } catch (const std::exception& e) {
             throw std::runtime_error(key + ": " + e.what());
         }
     }
 }
+}
+
+std::unique_ptr<VIVariant> VIToolbox::inputDefault(const std::string& key, unsigned slot,
+                                                   const std::string& typedJson, bool legacy) const {
+    auto item = json::parse(typedJson);
+    require(item.is_object() && item.size() == 2 && item.at("type").is_string(), "Invalid typed default");
+    for (const auto& v : variables) {
+        if (v.type == item.at("type") && accepts(key, true, slot, v.typeId, legacy))
+            return VIVariableManager::makeValue(0, {}, v.typeId, scalarDefault(v.typeId, item.at("value")));
+    }
+    throw std::invalid_argument("Default type not accepted at input " + std::to_string(slot));
+}
+
+bool VIToolbox::accepts(const std::string& key, bool input, std::size_t slot, VITypeId type, bool legacy) const {
+    const auto* node = find(key);
+    const auto* variable = find(type);
+    if (!node || !variable) return false;
+    if (legacy && key == "System.Text" && input && slot >= 250 && slot <= 255)
+        return type >= VITypeId::Int8 && type <= VITypeId::String;
+    const auto& slots = input ? node->inputs : node->outputs;
+    return std::any_of(slots.begin(), slots.end(), [&](const auto& s) {
+        return s.slot == slot && (s.type == variable->type ||
+            std::find(s.acceptedTypes.begin(), s.acceptedTypes.end(), variable->type) != s.acceptedTypes.end());
+    });
 }
 
 const VINodeTypeView* VIToolbox::find(const std::string& key) const {

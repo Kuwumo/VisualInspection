@@ -1,6 +1,6 @@
 # .vipro 工程存储表设计
 
-**已确认 · SQLite · 格式版本 v4 · [SW-001 工程存储](features/SW-001-工程存储.md)**
+**SQLite · 格式版本 v6 · [SW-001 工程存储](features/SW-001-工程存储.md) · [SW-004 节点配置与绑定](features/SW-004-系统工具-文本工具.md)**
 
 一个工程对应一个 `.vipro` 文件，使用四张业务表保存工程基础信息、任务、节点和变量。
 
@@ -20,7 +20,7 @@
 | 任务是否需要独立显示名？ | 沿用现有任务 ID，暂不增加 `name`。 | 若希望用户改名时保留固定 ID，可在 `tasks` 增加 `name`。 |
 | 如何确定要创建哪种节点？ | 新增必填的 `type_key`，由宿主按稳定类型标识查找节点工厂。 | 同一种节点可创建多次，也可改显示名。需要宿主提供类型与创建、销毁函数的映射。 |
 | 临时变量重开后是否保留？ | 保存定义和配置初值，重开时从初值开始。普通变量恢复上次保存时的值。 | 工程和任务都可定义临时变量，运行中间值不会覆盖初值。 |
-| 重新打开后要恢复到什么程度？ | 恢复工程基础信息、任务、节点定义和变量。 | 首期不保存算法参数、输入输出绑定或连线，恢复变量不等于恢复节点绑定。 |
+| 重新打开后要恢复到什么程度？ | 恢复工程基础信息、任务、节点定义、变量、配置和绑定。 | 先恢复变量，再按作用域和 ID 恢复绑定，最后初始化节点。 |
 
 ## 2. 一级字段与存储规则
 
@@ -62,6 +62,10 @@
 | `position` | INTEGER | 任务内节点的执行序号，从 1 开始 | 正整数，同一任务内唯一 | `2` |
 | `name` | TEXT | `VINodeArgs::name`，界面显示名 | 默认 `''`，允许重名 | `'阈值检测'` |
 | `type_key` | TEXT | 创建节点时记录的工厂类型标识 | 非空串，可重复 | `'image.threshold'` |
+| `config` | TEXT | 节点配置 JSON 对象 | 默认 `{}` | `{"version":1}` |
+| `input_defaults` | TEXT | 实例输入默认值 JSON 数组 | 同一槽位最多一项，省略表示无覆盖值 | `[{"slot":1,"default":{"type":"String","value":""}}]` |
+| `legacy_inputs` | INTEGER | 保留旧输入布局，独立于 config | 0 或 1 | 旧文本节点使用高槽位时为 1 |
+| `bindings` | TEXT | 绑定 JSON 数组，input=true 表示输入，project=true 表示工程作用域 | 同方向槽位唯一，ID 为正整数 | `[{"input":true,"slot":1,"project":true,"id":1}]` |
 
 [VINodeArgs](../src/VIBase/VINodeArgs.h) 提供名称、ID 和运行时资源。创建可保存的节点时，调用 [VITask::createNode](../src/VICore/VITask.h) 除传入创建、销毁函数外，还需传入 `typeKey`。未提供类型键的节点不能保存。函数地址、DLL 绝对路径、预分配内存、日志对象、上下文指针及执行状态均不入库。
 
@@ -136,6 +140,10 @@ CREATE TABLE task_nodes (
              CHECK (typeof(position) = 'integer' AND position > 0),
     name     TEXT NOT NULL DEFAULT '',
     type_key TEXT NOT NULL CHECK (type_key <> ''),
+    config TEXT NOT NULL DEFAULT '{}',
+    bindings TEXT NOT NULL DEFAULT '[]',
+    input_defaults TEXT NOT NULL DEFAULT '[]',
+    legacy_inputs INTEGER NOT NULL DEFAULT 0 CHECK(legacy_inputs IN (0,1)),
     PRIMARY KEY (task_id, id),
     UNIQUE (task_id, position),
     FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
@@ -180,7 +188,7 @@ CREATE INDEX variables_task ON variables (task_id);
 
 INSERT INTO project (key, value) VALUES ('name', '瓶盖检测');
 PRAGMA application_id = 0x56495052;
-PRAGMA user_version = 4;
+PRAGMA user_version = 6;
 COMMIT;
 ```
 
@@ -233,7 +241,7 @@ ORDER BY t.position, n.position;
 
 ## 5. 工程读写
 
-**文件校验。** 新建或重试保存到空库时，在写事务内建表并设置文件标识。打开或覆盖已有工程前，检查 `application_id = 0x56495052`（VIPR）和 `user_version = 4`。任一项不符则拒绝操作。
+**文件校验。** 检查 `application_id = 0x56495052`（VIPR）和版本 4、5 或 6。只读打开 v4 时按空配置和空绑定恢复。v5 继续读取已有配置和绑定。两者都没有实例默认值。旧文本节点已使用 250～255 号输入时保留旧布局。首次保存时在写事务内补齐缺少的列并升级至 v6。需要兼容旧程序时应先另存副本。
 
 **修改标记。** 工程基础信息、变量定义、普通变量的值（含运行写入）或临时变量的配置初值变化时，标记工程已修改。仅临时变量的运行值变化时，不标记。
 
