@@ -1,5 +1,5 @@
 // 作者：YJ
-// 修改时间：2026-12-08
+// 修改时间：2026-12-18
 
 #include "VILogger.h"
 
@@ -28,6 +28,16 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace vi::log {
 namespace {
@@ -328,11 +338,93 @@ private:
     std::unique_ptr<RotatingFileSink> sink_;
 };
 
+#ifdef _WIN32
+// Windows 控制台默认代码页通常是 936。日志正文是 UTF-8，WriteConsoleA 会按当前代码页解释字节，中文就会乱码。
+// 这里把 UTF-8 转成 UTF-16 后用 WriteConsoleW 输出；重定向到文件或管道时仍写 UTF-8 字节。
+class Utf8ConsoleSink final : public spdlog::sinks::base_sink<std::mutex> {
+public:
+    Utf8ConsoleSink()
+        : handle_(GetStdHandle(STD_OUTPUT_HANDLE)) {
+        DWORD mode = 0;
+        isConsole_ = handle_ != nullptr && handle_ != INVALID_HANDLE_VALUE &&
+                     GetConsoleMode(handle_, &mode) != 0;
+        colors_[spdlog::level::trace] = FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE;
+        colors_[spdlog::level::debug] = FOREGROUND_GREEN | FOREGROUND_BLUE;
+        colors_[spdlog::level::info] = FOREGROUND_GREEN;
+        colors_[spdlog::level::warn] = FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_INTENSITY;
+        colors_[spdlog::level::err] = FOREGROUND_RED | FOREGROUND_INTENSITY;
+        colors_[spdlog::level::critical] = BACKGROUND_RED | FOREGROUND_RED | FOREGROUND_GREEN |
+                                          FOREGROUND_BLUE | FOREGROUND_INTENSITY;
+    }
+
+protected:
+    void sink_it_(const spdlog::details::log_msg& msg) override {
+        if (handle_ == nullptr || handle_ == INVALID_HANDLE_VALUE) {
+            return;
+        }
+        msg.color_range_start = 0;
+        msg.color_range_end = 0;
+        spdlog::memory_buf_t formatted;
+        formatter_->format(msg, formatted);
+        if (!isConsole_) {
+            DWORD written = 0;
+            WriteFile(handle_, formatted.data(), static_cast<DWORD>(formatted.size()), &written, nullptr);
+            return;
+        }
+        if (msg.color_range_end > msg.color_range_start) {
+            writeWide(formatted, 0, msg.color_range_start);
+            const WORD original = setForeground(colors_[static_cast<std::size_t>(msg.level)]);
+            writeWide(formatted, msg.color_range_start, msg.color_range_end);
+            SetConsoleTextAttribute(handle_, original);
+            writeWide(formatted, msg.color_range_end, formatted.size());
+            return;
+        }
+        writeWide(formatted, 0, formatted.size());
+    }
+
+    void flush_() override {}
+
+private:
+    WORD setForeground(WORD color) const {
+        CONSOLE_SCREEN_BUFFER_INFO info{};
+        if (!GetConsoleScreenBufferInfo(handle_, &info)) {
+            return FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE;
+        }
+        const WORD next = static_cast<WORD>(color | (info.wAttributes & 0xfff0));
+        SetConsoleTextAttribute(handle_, next);
+        return info.wAttributes;
+    }
+
+    void writeWide(const spdlog::memory_buf_t& formatted, std::size_t start, std::size_t end) const {
+        if (end <= start) {
+            return;
+        }
+        const int bytes = static_cast<int>(end - start);
+        const int chars = MultiByteToWideChar(CP_UTF8, 0, formatted.data() + start, bytes, nullptr, 0);
+        if (chars <= 0) {
+            return;
+        }
+        std::wstring wide(static_cast<std::size_t>(chars), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, formatted.data() + start, bytes, wide.data(), chars);
+        DWORD written = 0;
+        WriteConsoleW(handle_, wide.data(), static_cast<DWORD>(wide.size()), &written, nullptr);
+    }
+
+    HANDLE handle_;
+    bool isConsole_ = false;
+    std::array<WORD, spdlog::level::n_levels> colors_{};
+};
+#endif
+
 std::vector<spdlog::sink_ptr> makeSinks(const Settings& settings) {
     // 文件输出始终启用。控制台输出由配置决定，两者使用相同的日志格式。
     std::vector<spdlog::sink_ptr> sinks;
     if (settings.console) {
+#ifdef _WIN32
+        sinks.push_back(std::make_shared<Utf8ConsoleSink>());
+#else
         sinks.push_back(std::make_shared<spdlog::sinks::stdout_color_sink_mt>());
+#endif
     }
     if (settings.directoryRoll == DirectoryRoll::off) {
         sinks.push_back(openRotatingFile(settings.file, settings.maxBytes, settings.maxFiles));

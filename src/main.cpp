@@ -76,6 +76,9 @@ int main() {
 #else
     try {
 #ifdef _WIN32
+        // 标准错误流里的中文按 UTF-8 写出。控制台默认代码页常见为 936，不切换会显示成乱码。
+        SetConsoleOutputCP(CP_UTF8);
+        SetConsoleCP(CP_UTF8);
         WSADATA data{};
         if (WSAStartup(MAKEWORD(2, 2), &data) != 0) {
             std::cerr << "无法初始化网络\n";
