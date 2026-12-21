@@ -1,3 +1,4 @@
+#include "VIBase/VIJson.h"
 // 作者：YJ
 // 修改时间：2026-12-18
 
@@ -17,7 +18,6 @@
 #include <map>
 #include <optional>
 #include <set>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
@@ -28,360 +28,23 @@
 namespace vi::protocol {
 namespace {
 constexpr std::size_t maxFrame = 1048576;
-constexpr int maxDepth = 128;
 constexpr std::size_t maxIds = 65536;
 
-struct Json {
-    enum class Kind { Null, Bool, Number, String, Array, Object } kind = Kind::Null;
-    bool boolean = false;
-    std::string text;
-    std::vector<Json> array;
-    std::vector<std::pair<std::string, Json>> object;
+using json::Json;
 
-    const Json* field(std::string_view key) const {
-        for (const auto& item : object) {
-            if (item.first == key) {
-                return &item.second;
-            }
-        }
-        return nullptr;
-    }
-};
-
-bool validUtf8(std::string_view text) {
-    const auto* data = reinterpret_cast<const unsigned char*>(text.data());
-    std::size_t i = 0;
-    while (i < text.size()) {
-        const unsigned char lead = data[i];
-        std::size_t need = 0;
-        if (lead <= 0x7F) {
-            need = 1;
-        } else if (lead >= 0xC2 && lead <= 0xDF) {
-            need = 2;
-        } else if (lead >= 0xE0 && lead <= 0xEF) {
-            need = 3;
-        } else if (lead >= 0xF0 && lead <= 0xF4) {
-            need = 4;
-        } else {
-            return false;
-        }
-        if (i + need > text.size()) {
-            return false;
-        }
-        for (std::size_t j = 1; j < need; ++j) {
-            if ((data[i + j] & 0xC0) != 0x80) {
-                return false;
-            }
-        }
-        if (need == 3) {
-            if (lead == 0xE0 && data[i + 1] < 0xA0) return false;
-            if (lead == 0xED && data[i + 1] >= 0xA0) return false;
-        }
-        if (need == 4) {
-            if (lead == 0xF0 && data[i + 1] < 0x90) return false;
-            if (lead == 0xF4 && data[i + 1] >= 0x90) return false;
-        }
-        i += need;
-    }
-    return true;
+const Json* lookup(const Json& object, std::string_view key) {
+    const auto it = object.find(key);
+    return it == object.end() ? nullptr : &*it;
 }
 
-class Parser {
-public:
-    explicit Parser(std::string_view text) : text_(text) {}
+std::int64_t signedNumber(const Json& value) {
+    if (!value.is_number_integer() || (value.is_number_unsigned() && value.get<std::uint64_t>() > INT64_MAX))
+        throw vi::core::VIFault({"INVALID_PARAMS", "整数超出范围或格式无效", {}});
+    return value.get<std::int64_t>();
+}
 
-    Json parse() {
-        skip();
-        auto value = parseValue(0);
-        skip();
-        if (pos_ != text_.size()) {
-            throw std::invalid_argument("trailing");
-        }
-        return value;
-    }
-
-private:
-    Json parseValue(int depth) {
-        if (depth > maxDepth) {
-            throw std::invalid_argument("depth");
-        }
-        skip();
-        if (pos_ >= text_.size()) {
-            throw std::invalid_argument("eof");
-        }
-        const char ch = text_[pos_];
-        if (ch == '{') {
-            if (depth + 1 > maxDepth) {
-                throw std::invalid_argument("depth");
-            }
-            return parseObject(depth + 1);
-        }
-        if (ch == '[') {
-            if (depth + 1 > maxDepth) {
-                throw std::invalid_argument("depth");
-            }
-            return parseArray(depth + 1);
-        }
-        if (ch == '"') {
-            Json value;
-            value.kind = Json::Kind::String;
-            value.text = parseString();
-            return value;
-        }
-        if (ch == 't' || ch == 'f') {
-            return parseBool();
-        }
-        if (ch == 'n') {
-            return parseNull();
-        }
-        return parseNumber();
-    }
-
-    Json parseObject(int depth) {
-        Json value;
-        value.kind = Json::Kind::Object;
-        ++pos_;
-        skip();
-        if (consume('}')) {
-            return value;
-        }
-        std::unordered_set<std::string> keys;
-        for (;;) {
-            skip();
-            if (pos_ >= text_.size() || text_[pos_] != '"') {
-                throw std::invalid_argument("key");
-            }
-            auto key = parseString();
-            if (!keys.insert(key).second) {
-                throw std::invalid_argument("duplicate");
-            }
-            skip();
-            if (!consume(':')) {
-                throw std::invalid_argument("colon");
-            }
-            value.object.emplace_back(std::move(key), parseValue(depth));
-            skip();
-            if (consume('}')) {
-                return value;
-            }
-            if (!consume(',')) {
-                throw std::invalid_argument("comma");
-            }
-        }
-    }
-
-    Json parseArray(int depth) {
-        Json value;
-        value.kind = Json::Kind::Array;
-        ++pos_;
-        skip();
-        if (consume(']')) {
-            return value;
-        }
-        for (;;) {
-            value.array.push_back(parseValue(depth));
-            skip();
-            if (consume(']')) {
-                return value;
-            }
-            if (!consume(',')) {
-                throw std::invalid_argument("comma");
-            }
-        }
-    }
-
-    std::string parseString() {
-        ++pos_;
-        std::string result;
-        while (pos_ < text_.size()) {
-            const unsigned char ch = static_cast<unsigned char>(text_[pos_++]);
-            if (ch == '"') {
-                return result;
-            }
-            if (ch == '\\') {
-                if (pos_ >= text_.size()) {
-                    throw std::invalid_argument("escape");
-                }
-                const char esc = text_[pos_++];
-                switch (esc) {
-                case '"':
-                case '\\':
-                case '/': result.push_back(esc); break;
-                case 'b': result.push_back('\b'); break;
-                case 'f': result.push_back('\f'); break;
-                case 'n': result.push_back('\n'); break;
-                case 'r': result.push_back('\r'); break;
-                case 't': result.push_back('\t'); break;
-                case 'u': {
-                    if (pos_ + 4 > text_.size()) {
-                        throw std::invalid_argument("unicode");
-                    }
-                    unsigned code = 0;
-                    for (int i = 0; i < 4; ++i) {
-                        code = (code << 4) + hex(text_[pos_++]);
-                    }
-                    if (code >= 0xD800 && code <= 0xDBFF) {
-                        if (pos_ + 6 > text_.size() || text_[pos_] != '\\' || text_[pos_ + 1] != 'u') {
-                            throw std::invalid_argument("unicode");
-                        }
-                        pos_ += 2;
-                        unsigned low = 0;
-                        for (int i = 0; i < 4; ++i) {
-                            low = (low << 4) + hex(text_[pos_++]);
-                        }
-                        if (low < 0xDC00 || low > 0xDFFF) {
-                            throw std::invalid_argument("unicode");
-                        }
-                        code = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
-                    } else if (code >= 0xDC00 && code <= 0xDFFF) {
-                        throw std::invalid_argument("unicode");
-                    }
-                    appendUtf8(result, code);
-                    break;
-                }
-                default: throw std::invalid_argument("escape");
-                }
-            } else if (ch < 0x20) {
-                throw std::invalid_argument("control");
-            } else {
-                result.push_back(static_cast<char>(ch));
-            }
-        }
-        throw std::invalid_argument("string");
-    }
-
-    Json parseBool() {
-        Json value;
-        value.kind = Json::Kind::Bool;
-        if (text_.substr(pos_, 4) == "true") {
-            value.boolean = true;
-            pos_ += 4;
-            return value;
-        }
-        if (text_.substr(pos_, 5) == "false") {
-            pos_ += 5;
-            return value;
-        }
-        throw std::invalid_argument("bool");
-    }
-
-    Json parseNull() {
-        if (text_.substr(pos_, 4) != "null") {
-            throw std::invalid_argument("null");
-        }
-        pos_ += 4;
-        return {};
-    }
-
-    Json parseNumber() {
-        const auto start = pos_;
-        if (text_[pos_] == '-') {
-            ++pos_;
-        }
-        if (pos_ >= text_.size() || !std::isdigit(static_cast<unsigned char>(text_[pos_]))) {
-            throw std::invalid_argument("number");
-        }
-        if (text_[pos_] == '0') {
-            ++pos_;
-        } else {
-            while (pos_ < text_.size() && std::isdigit(static_cast<unsigned char>(text_[pos_]))) {
-                ++pos_;
-            }
-        }
-        if (pos_ < text_.size() && text_[pos_] == '.') {
-            ++pos_;
-            if (pos_ >= text_.size() || !std::isdigit(static_cast<unsigned char>(text_[pos_]))) {
-                throw std::invalid_argument("number");
-            }
-            while (pos_ < text_.size() && std::isdigit(static_cast<unsigned char>(text_[pos_]))) {
-                ++pos_;
-            }
-        }
-        if (pos_ < text_.size() && (text_[pos_] == 'e' || text_[pos_] == 'E')) {
-            ++pos_;
-            if (pos_ < text_.size() && (text_[pos_] == '+' || text_[pos_] == '-')) {
-                ++pos_;
-            }
-            if (pos_ >= text_.size() || !std::isdigit(static_cast<unsigned char>(text_[pos_]))) {
-                throw std::invalid_argument("number");
-            }
-            while (pos_ < text_.size() && std::isdigit(static_cast<unsigned char>(text_[pos_]))) {
-                ++pos_;
-            }
-        }
-        Json value;
-        value.kind = Json::Kind::Number;
-        value.text = std::string(text_.substr(start, pos_ - start));
-        return value;
-    }
-
-    void skip() {
-        while (pos_ < text_.size() && std::isspace(static_cast<unsigned char>(text_[pos_]))) {
-            ++pos_;
-        }
-    }
-
-    bool consume(char ch) {
-        if (pos_ < text_.size() && text_[pos_] == ch) {
-            ++pos_;
-            return true;
-        }
-        return false;
-    }
-
-    static unsigned hex(char ch) {
-        if (ch >= '0' && ch <= '9') return static_cast<unsigned>(ch - '0');
-        if (ch >= 'a' && ch <= 'f') return static_cast<unsigned>(ch - 'a' + 10);
-        if (ch >= 'A' && ch <= 'F') return static_cast<unsigned>(ch - 'A' + 10);
-        throw std::invalid_argument("hex");
-    }
-
-    static void appendUtf8(std::string& out, unsigned code) {
-        if (code <= 0x7F) {
-            out.push_back(static_cast<char>(code));
-        } else if (code <= 0x7FF) {
-            out.push_back(static_cast<char>(0xC0 | (code >> 6)));
-            out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
-        } else if (code <= 0xFFFF) {
-            out.push_back(static_cast<char>(0xE0 | (code >> 12)));
-            out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
-            out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
-        } else {
-            out.push_back(static_cast<char>(0xF0 | (code >> 18)));
-            out.push_back(static_cast<char>(0x80 | ((code >> 12) & 0x3F)));
-            out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
-            out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
-        }
-    }
-
-    std::string_view text_;
-    std::size_t pos_ = 0;
-};
-
-std::string escape(std::string_view text) {
-    std::string out = "\"";
-    for (unsigned char ch : text) {
-        switch (ch) {
-        case '"': out += "\\\""; break;
-        case '\\': out += "\\\\"; break;
-        case '\b': out += "\\b"; break;
-        case '\f': out += "\\f"; break;
-        case '\n': out += "\\n"; break;
-        case '\r': out += "\\r"; break;
-        case '\t': out += "\\t"; break;
-        default:
-            if (ch < 0x20) {
-                const char* hex = "0123456789abcdef";
-                out += "\\u00";
-                out.push_back(hex[ch >> 4]);
-                out.push_back(hex[ch & 0x0F]);
-            } else {
-                out.push_back(static_cast<char>(ch));
-            }
-        }
-    }
-    out.push_back('"');
-    return out;
+Json optionalId(const std::optional<std::uint64_t>& id) {
+    return id ? Json(std::to_string(*id)) : Json(nullptr);
 }
 
 std::string base64Encode(const std::vector<std::uint8_t>& bytes) {
@@ -432,52 +95,42 @@ std::vector<std::uint8_t> base64Decode(std::string_view text) {
 
 std::string errorLine(const std::optional<std::string>& id, std::string_view code, std::string_view message,
                       const std::map<std::string, std::string>& details = {}) {
-    std::ostringstream out;
-    out << "{\"v\":1,\"id\":";
-    if (id) out << escape(*id); else out << "null";
-    out << ",\"ok\":false,\"error\":{\"code\":" << escape(code)
-        << ",\"message\":" << escape(message) << ",\"details\":{";
-    bool first = true;
-    for (const auto& item : details) {
-        if (!first) out << ',';
-        first = false;
-        out << escape(item.first) << ':' << escape(item.second);
-    }
-    out << "}}}\n";
-    return out.str();
+    Json error = {{"code", code}, {"message", message}, {"details", details}};
+    return Json{{"v", 1}, {"id", id ? Json(*id) : Json(nullptr)}, {"ok", false},
+                {"error", std::move(error)}}.dump() + '\n';
 }
 
-std::string okLine(std::string_view id, const std::string& result) {
-    return std::string("{\"v\":1,\"id\":") + escape(id) + ",\"ok\":true,\"result\":" + result + "}\n";
+std::string okLine(std::string_view id, Json result) {
+    return Json{{"v", 1}, {"id", id}, {"ok", true}, {"result", std::move(result)}}.dump() + '\n';
 }
 
 const Json& requireObject(const Json& value) {
-    if (value.kind != Json::Kind::Object) {
+    if (!value.is_object()) {
         throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "参数必须是对象", {}});
     }
     return value;
 }
 
 std::string requireString(const Json& object, std::string_view key, bool allowEmpty = false) {
-    const auto* field = object.field(key);
-    if (!field || field->kind != Json::Kind::String || (!allowEmpty && field->text.empty())) {
+    const auto* field = lookup(object, key);
+    if (!field || !field->is_string() || (!allowEmpty && field->get_ref<const std::string&>().empty())) {
         throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "缺少或非法字符串字段", {{"field", std::string("params.") + std::string(key)}}});
     }
-    for (unsigned char ch : field->text) {
+    for (unsigned char ch : field->get_ref<const std::string&>()) {
         if (ch < 0x20) {
             throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "缺少或非法字符串字段", {{"field", std::string("params.") + std::string(key)}}});
         }
     }
-    return field->text;
+    return field->get<std::string>();
 }
 
 bool optionalBool(const Json& object, std::string_view key, bool fallback) {
-    const auto* field = object.field(key);
+    const auto* field = lookup(object, key);
     if (!field) return fallback;
-    if (field->kind != Json::Kind::Bool) {
+    if (!field->is_boolean()) {
         throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "布尔字段类型错误", {}});
     }
-    return field->boolean;
+    return field->get<bool>();
 }
 
 std::uint64_t parseId(std::string_view text) {
@@ -499,21 +152,21 @@ std::uint64_t parseId(std::string_view text) {
 }
 
 std::int64_t parseIndex(const Json& object, std::string_view key) {
-    const auto* field = object.field(key);
-    if (!field || field->kind != Json::Kind::Number || field->text.find_first_of(".eE") != std::string::npos) {
+    const auto* field = lookup(object, key);
+    if (!field) {
         throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "下标必须是整数", {}});
     }
-    return std::stoll(field->text);
+    return signedNumber(*field);
 }
 
 void rejectUnknown(const Json& object, std::initializer_list<std::string_view> allowed) {
-    for (const auto& item : object.object) {
+    for (const auto& item : object.items()) {
         bool found = false;
         for (auto key : allowed) {
-            if (item.first == key) found = true;
+            if (item.key() == key) found = true;
         }
         if (!found) {
-            throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "存在未定义字段", {{"field", item.first}}});
+            throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "存在未定义字段", {{"field", item.key()}}});
         }
     }
 }
@@ -571,21 +224,21 @@ vi::core::VIValue parseValue(vi::core::VITypeId type, const Json& json, int dept
     value.type = type;
     using vi::core::VITypeId;
     if (type == VITypeId::Unknown) {
-        if (json.kind != Json::Kind::Null) throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "Unknown 只能是 null", {}});
+        if (!json.is_null()) throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "Unknown 只能是 null", {}});
         return value;
     }
     if (type == VITypeId::Bool) {
-        if (json.kind != Json::Kind::Bool) throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "布尔值类型错误", {}});
-        value.boolean = json.boolean;
+        if (!json.is_boolean()) throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "布尔值类型错误", {}});
+        value.boolean = json.get<bool>();
         return value;
     }
     if (type == VITypeId::String) {
-        if (json.kind == Json::Kind::String) {
-            value.text = json.text;
+        if (json.is_string()) {
+            value.text = json.get_ref<const std::string&>();
             return value;
         }
-        if (json.kind == Json::Kind::Object && json.field("base64") && json.object.size() == 1) {
-            const auto bytes = base64Decode(json.field("base64")->text);
+        if (json.is_object() && json.contains("base64") && json.size() == 1) {
+            const auto bytes = base64Decode(json.at("base64").get_ref<const std::string&>());
             value.text.assign(bytes.begin(), bytes.end());
             value.binaryText = true;
             return value;
@@ -593,31 +246,31 @@ vi::core::VIValue parseValue(vi::core::VITypeId type, const Json& json, int dept
         throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "字符串值无效", {}});
     }
     if (type == VITypeId::Struct) {
-        if (json.kind != Json::Kind::Object || !json.field("base64") || json.object.size() != 1) {
+        if (!json.is_object() || !json.contains("base64") || json.size() != 1) {
             throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "结构体值无效", {}});
         }
-        value.bytes = base64Decode(json.field("base64")->text);
+        value.bytes = base64Decode(json.at("base64").get_ref<const std::string&>());
         return value;
     }
     if (type == VITypeId::Array) {
-        if (depth >= 32 || json.kind != Json::Kind::Array) {
+        if (depth >= 32 || !json.is_array()) {
             throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "数组无效或嵌套过深", {}});
         }
-        for (const auto& item : json.array) {
+        for (const auto& item : json) {
             requireObject(item);
             rejectUnknown(item, {"id", "name", "type", "value"});
             vi::core::VIArrayElement element;
             const auto idText = requireString(item, "id");
             element.id = idText == "0" ? 0 : parseId(idText);
-            const auto* nameField = item.field("name");
-            if (!nameField || nameField->kind != Json::Kind::String) {
+            const auto* nameField = lookup(item, "name");
+            if (!nameField || !nameField->is_string()) {
                 throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "数组元素名称无效", {}});
             }
-            element.name = nameField->text;
-            if (!item.field("value")) {
+            element.name = nameField->get_ref<const std::string&>();
+            if (!item.contains("value")) {
                 throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "数组元素缺少值", {}});
             }
-            element.value = parseValue(parseType(requireString(item, "type")), *item.field("value"), depth + 1);
+            element.value = parseValue(parseType(requireString(item, "type")), item.at("value"), depth + 1);
             value.array.push_back(std::move(element));
         }
         return value;
@@ -625,26 +278,26 @@ vi::core::VIValue parseValue(vi::core::VITypeId type, const Json& json, int dept
     if (type == VITypeId::Enum) {
         requireObject(json);
         rejectUnknown(json, {"aliases", "values", "selected"});
-        const auto* aliases = json.field("aliases");
-        const auto* values = json.field("values");
-        if (!aliases || !values || aliases->kind != Json::Kind::Array || values->kind != Json::Kind::Array ||
-            aliases->array.empty() || aliases->array.size() != values->array.size()) {
+        const auto* aliases = lookup(json, "aliases");
+        const auto* values = lookup(json, "values");
+        if (!aliases || !values || !aliases->is_array() || !values->is_array() ||
+            aliases->empty() || aliases->size() != values->size()) {
             throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "枚举定义无效", {}});
         }
-        for (std::size_t i = 0; i < aliases->array.size(); ++i) {
-            if (aliases->array[i].kind == Json::Kind::String) {
-                value.enumeration.aliases.push_back(aliases->array[i].text);
-            } else if (aliases->array[i].kind == Json::Kind::Object && aliases->array[i].field("base64") &&
-                       aliases->array[i].object.size() == 1) {
-                const auto bytes = base64Decode(aliases->array[i].field("base64")->text);
+        for (std::size_t i = 0; i < aliases->size(); ++i) {
+            if ((*aliases)[i].is_string()) {
+                value.enumeration.aliases.push_back((*aliases)[i].get<std::string>());
+            } else if ((*aliases)[i].is_object() && (*aliases)[i].contains("base64") &&
+                       (*aliases)[i].size() == 1) {
+                const auto bytes = base64Decode((*aliases)[i].at("base64").get<std::string>());
                 value.enumeration.aliases.emplace_back(bytes.begin(), bytes.end());
             } else {
                 throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "枚举别名无效", {}});
             }
-            if (values->array[i].kind != Json::Kind::String) {
+            if (!(*values)[i].is_string()) {
                 throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "枚举值无效", {}});
             }
-            value.enumeration.values.push_back(std::stoll(values->array[i].text));
+            value.enumeration.values.push_back(parseValue(VITypeId::Int64, (*values)[i], depth).integer);
         }
         const auto selected = parseIndex(json, "selected");
         if (selected < 0 || static_cast<std::size_t>(selected) >= value.enumeration.aliases.size()) {
@@ -654,8 +307,8 @@ vi::core::VIValue parseValue(vi::core::VITypeId type, const Json& json, int dept
         return value;
     }
     if (type == VITypeId::Float || type == VITypeId::Double) {
-        if (json.kind == Json::Kind::Object && json.field("bits")) {
-            const auto& bits = json.field("bits")->text;
+        if (json.is_object() && json.contains("bits")) {
+            const auto& bits = json.at("bits").get_ref<const std::string&>();
             const auto width = type == VITypeId::Float ? 8u : 16u;
             if (bits.size() != width) throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "浮点位型长度错误", {}});
             std::uint64_t raw = 0;
@@ -679,8 +332,8 @@ vi::core::VIValue parseValue(vi::core::VITypeId type, const Json& json, int dept
             value.specialReal = true;
             return value;
         }
-        if (json.kind != Json::Kind::Number) throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "浮点值无效", {}});
-        value.real = std::stod(json.text);
+        if (!json.is_number()) throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "浮点值无效", {}});
+        value.real = json.get<double>();
         if (!std::isfinite(value.real)) throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "浮点值必须有限", {}});
         if (type == VITypeId::Float) {
             const float narrowed = static_cast<float>(value.real);
@@ -690,12 +343,12 @@ vi::core::VIValue parseValue(vi::core::VITypeId type, const Json& json, int dept
         return value;
     }
     if (type == VITypeId::Int64 || type == VITypeId::UInt64) {
-        if (json.kind != Json::Kind::String) throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "64 位整数必须是字符串", {}});
+        if (!json.is_string()) throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "64 位整数必须是字符串", {}});
+        const auto& text = json.get_ref<const std::string&>();
         if (type == VITypeId::UInt64) {
-            value.unsignedInteger = json.text == "0" ? 0 : parseId(json.text);
+            value.unsignedInteger = text == "0" ? 0 : parseId(text);
             return value;
         }
-        const auto& text = json.text;
         const bool negative = !text.empty() && text.front() == '-';
         const auto digits = negative ? std::string_view(text).substr(1) : std::string_view(text);
         if (digits.empty() || (digits.size() > 1 && digits.front() == '0') || digits == "0" && negative) {
@@ -711,10 +364,8 @@ vi::core::VIValue parseValue(vi::core::VITypeId type, const Json& json, int dept
         }
         return value;
     }
-    if (json.kind != Json::Kind::Number || json.text.find_first_of(".eE") != std::string::npos) {
-        throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "整数类型错误", {}});
-    }
-    value.integer = std::stoll(json.text);
+    value.integer = signedNumber(json);
+
     auto rejectRange = [] { throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "整数超出类型范围", {}}); };
     if (type == VITypeId::Int8 && (value.integer < -128 || value.integer > 127)) rejectRange();
     if (type == VITypeId::UInt8 && (value.integer < 0 || value.integer > 255)) rejectRange();
@@ -728,105 +379,86 @@ vi::core::VIValue parseValue(vi::core::VITypeId type, const Json& json, int dept
     return value;
 }
 
-std::string encodeValue(const vi::core::VIValue& value) {
+Json encodeValue(const vi::core::VIValue& value) {
     using vi::core::VITypeId;
     switch (value.type) {
-    case VITypeId::Unknown: return "null";
-    case VITypeId::Bool: return value.boolean ? "true" : "false";
-    case VITypeId::Char: return std::to_string(static_cast<unsigned char>(value.character));
-    case VITypeId::Int64: return escape(std::to_string(value.integer));
-    case VITypeId::UInt64: return escape(std::to_string(value.unsignedInteger));
+    case VITypeId::Unknown: return nullptr;
+    case VITypeId::Bool: return value.boolean;
+    case VITypeId::Char: return static_cast<unsigned char>(value.character);
+    case VITypeId::Int64: return std::to_string(value.integer);
+    case VITypeId::UInt64: return std::to_string(value.unsignedInteger);
     case VITypeId::Float:
     case VITypeId::Double:
         if (value.specialReal) {
-            std::ostringstream bits;
-            bits << "{\"bits\":\"";
+            char buffer[17];
             if (value.type == VITypeId::Float) {
                 float number = static_cast<float>(value.real);
                 std::uint32_t raw = 0;
                 std::memcpy(&raw, &number, sizeof(raw));
-                char buffer[9];
                 std::snprintf(buffer, sizeof(buffer), "%08x", raw);
-                bits << buffer;
             } else {
                 std::uint64_t raw = 0;
                 std::memcpy(&raw, &value.real, sizeof(raw));
-                char buffer[17];
                 std::snprintf(buffer, sizeof(buffer), "%016llx", static_cast<unsigned long long>(raw));
-                bits << buffer;
             }
-            bits << "\"}";
-            return bits.str();
+            return Json{{"bits", buffer}};
         }
-        return std::to_string(value.real);
+        return value.real;
     case VITypeId::String:
         if (value.binaryText) {
-            return std::string("{\"base64\":") + escape(base64Encode(std::vector<std::uint8_t>(value.text.begin(), value.text.end()))) + "}";
+            return Json{{"base64", base64Encode({value.text.begin(), value.text.end()})}};
         }
-        return escape(value.text);
+        return value.text;
     case VITypeId::Struct:
-        return std::string("{\"base64\":") + escape(base64Encode(value.bytes)) + "}";
+        return Json{{"base64", base64Encode(value.bytes)}};
     case VITypeId::Enum: {
-        std::ostringstream out;
-        out << "{\"aliases\":[";
-        for (std::size_t i = 0; i < value.enumeration.aliases.size(); ++i) {
-            if (i) out << ',';
-            out << escape(value.enumeration.aliases[i]);
+        Json aliases = Json::array(), values = Json::array();
+        for (const auto& alias : value.enumeration.aliases) {
+            try {
+                (void)Json(alias).dump();
+                aliases.push_back(alias);
+            } catch (const Json::type_error&) {
+                aliases.push_back(Json{{"base64", base64Encode({alias.begin(), alias.end()})}});
+            }
         }
-        out << "],\"values\":[";
-        for (std::size_t i = 0; i < value.enumeration.values.size(); ++i) {
-            if (i) out << ',';
-            out << escape(std::to_string(value.enumeration.values[i]));
-        }
-        out << "],\"selected\":" << value.enumeration.selected << '}';
-        return out.str();
+        for (auto number : value.enumeration.values) values.push_back(std::to_string(number));
+        return Json{{"aliases", std::move(aliases)}, {"values", std::move(values)},
+                    {"selected", value.enumeration.selected}};
     }
     case VITypeId::Array: {
-        std::ostringstream out;
-        out << '[';
-        for (std::size_t i = 0; i < value.array.size(); ++i) {
-            if (i) out << ',';
-            out << "{\"id\":" << escape(std::to_string(value.array[i].id))
-                << ",\"name\":" << escape(value.array[i].name)
-                << ",\"type\":" << escape(typeName(value.array[i].value.type))
-                << ",\"value\":" << encodeValue(value.array[i].value) << '}';
+        Json elements = Json::array();
+        for (const auto& item : value.array) {
+            elements.push_back(Json{{"id", std::to_string(item.id)}, {"name", item.name},
+                                    {"type", typeName(item.value.type)}, {"value", encodeValue(item.value)}});
         }
-        out << ']';
-        return out.str();
+        return elements;
     }
     default:
-        if (value.type == VITypeId::UInt8 || value.type == VITypeId::UInt16 || value.type == VITypeId::UInt32) {
-            return std::to_string(value.unsignedInteger);
-        }
-        return std::to_string(value.integer);
+        if (value.type == VITypeId::UInt8 || value.type == VITypeId::UInt16 || value.type == VITypeId::UInt32)
+            return value.unsignedInteger;
+        return value.integer;
     }
 }
 
-std::string encodeError(const vi::core::VIError& error) {
-    std::ostringstream out;
-    out << "{\"code\":" << escape(error.code) << ",\"message\":" << escape(error.message) << ",\"details\":{";
-    bool first = true;
-    for (const auto& item : error.details) {
-        if (!first) out << ',';
-        first = false;
-        out << escape(item.first) << ':' << escape(item.second);
+Json encodeRun(const vi::core::VIRunView& run, bool statusShape) {
+    Json result = {{"runId", std::to_string(run.runId)}, {"state", run.state}, {"error", nullptr}};
+    if (run.error) {
+        result["error"] = {{"code", run.error->code}, {"message", run.error->message},
+                           {"details", run.error->details}};
     }
-    out << "}}";
-    return out.str();
-}
-
-std::string encodeRun(const vi::core::VIRunView& run, bool statusShape) {
-    std::ostringstream out;
-    out << "{\"runId\":" << escape(std::to_string(run.runId));
     if (statusShape) {
-        out << ",\"projectId\":" << escape(std::to_string(run.projectId))
-            << ",\"taskId\":" << (run.taskId ? escape(*run.taskId) : "null")
-            << ",\"nodeId\":" << (run.nodeId ? escape(*run.nodeId) : "null")
-            << ",\"mode\":" << escape(run.mode);
+        result["projectId"] = std::to_string(run.projectId);
+        result["taskId"] = run.taskId ? Json(*run.taskId) : Json(nullptr);
+        result["nodeId"] = run.nodeId ? Json(*run.nodeId) : Json(nullptr);
+        result["mode"] = run.mode;
     }
-    out << ",\"state\":" << escape(run.state)
-        << ",\"error\":" << (run.error ? encodeError(*run.error) : "null") << '}';
-    return out.str();
+    return result;
+}
+
+Json waitResult(const vi::core::VIRunView& run, bool timedOut) {
+    auto result = encodeRun(run, false);
+    result["timedOut"] = timedOut;
+    return result;
 }
 }
 
@@ -869,8 +501,8 @@ struct VIProtocol::Impl {
                 throw vi::core::VIFault(vi::core::VIError{"PATH_DENIED", "工程路径不被允许", {}});
             }
         }
-        const auto root = std::filesystem::weakly_canonical(work / "projects");
-        auto path = work / "projects" / std::filesystem::u8path(relative);
+        const auto root = std::filesystem::weakly_canonical(work / std::filesystem::u8path(core.settings().projectDirectory));
+        auto path = work / std::filesystem::u8path(core.settings().projectDirectory) / std::filesystem::u8path(relative);
         std::filesystem::path resolved;
         if (std::filesystem::exists(path)) {
             resolved = std::filesystem::weakly_canonical(path);
@@ -920,42 +552,40 @@ struct VIProtocol::Impl {
     }
 
     std::string relativeProject(const std::string& absolute) const {
-        const auto root = std::filesystem::absolute(work / "projects").lexically_normal();
+        const auto root = std::filesystem::absolute(work / std::filesystem::u8path(core.settings().projectDirectory)).lexically_normal();
         return std::filesystem::relative(absolute, root).generic_string();
     }
 
     std::string handle(const std::string& line) {
-        if (!validUtf8(line) || line.empty()) {
-            return errorLine(std::nullopt, "INVALID_JSON", "无法解析请求");
-        }
+
         Json request;
         try {
-            request = Parser(line).parse();
+            request = json::parse(line);
         } catch (...) {
             return errorLine(std::nullopt, "INVALID_JSON", "无法解析请求");
         }
-        if (request.kind != Json::Kind::Object) {
+        if (!request.is_object()) {
             return errorLine(std::nullopt, "INVALID_REQUEST", "请求必须是对象");
         }
-        const auto* idField = request.field("id");
+        const auto* idField = lookup(request, "id");
         std::optional<std::string> id;
-        if (idField && idField->kind == Json::Kind::String) {
-            id = idField->text;
+        if (idField && idField->is_string()) {
+            id = idField->get_ref<const std::string&>();
         }
         try {
-            for (const auto& item : request.object) {
-                if (item.first != "v" && item.first != "id" && item.first != "cmd" && item.first != "params") {
+            for (const auto& item : request.items()) {
+                if (item.key() != "v" && item.key() != "id" && item.key() != "cmd" && item.key() != "params") {
                     throw vi::core::VIFault(vi::core::VIError{"INVALID_REQUEST", "请求信封不合法", {}});
                 }
             }
-            const auto* version = request.field("v");
-            const auto* cmd = request.field("cmd");
-            const auto* params = request.field("params");
-            if (!version || version->kind != Json::Kind::Number || !id || !cmd || cmd->kind != Json::Kind::String ||
-                !params || params->kind != Json::Kind::Object) {
+            const auto* version = lookup(request, "v");
+            const auto* cmd = lookup(request, "cmd");
+            const auto* params = lookup(request, "params");
+            if (!version || !version->is_number() || !id || !cmd || !cmd->is_string() ||
+                !params || !params->is_object()) {
                 throw vi::core::VIFault(vi::core::VIError{"INVALID_REQUEST", "请求信封不合法", {}});
             }
-            if (version->text != "1") {
+            if (!version->is_number_integer() || *version != 1) {
                 throw vi::core::VIFault(vi::core::VIError{"UNSUPPORTED_VERSION", "不支持的协议版本", {}});
             }
             if (id->empty() || id->size() > 64) {
@@ -973,12 +603,13 @@ struct VIProtocol::Impl {
             if (!ids.insert(*id).second) {
                 throw vi::core::VIFault(vi::core::VIError{"DUPLICATE_ID", "请求编号重复", {}});
             }
-            log(0, "收到指令 " + cmd->text + " id=" + *id);
-            auto result = dispatch(cmd->text, *params, *id);
+            const auto& command = cmd->get_ref<const std::string&>();
+            log(0, "收到指令 " + command + " id=" + *id);
+            auto result = dispatch(command, *params, *id);
             if (!result) {
                 return {};
             }
-            auto reply = okLine(*id, *result);
+            auto reply = okLine(*id, std::move(*result));
             if (reply.size() > maxFrame + 1) {
                 return errorLine(id, "RESULT_TOO_LARGE", "回复超过长度上限");
             }
@@ -986,34 +617,47 @@ struct VIProtocol::Impl {
         } catch (const vi::core::VIFault& fault) {
             log(2, std::string("指令失败 ") + fault.error().code);
             return errorLine(id, fault.error().code, fault.error().message, fault.error().details);
+        } catch (const Json::exception&) {
+            return errorLine(id, "INVALID_PARAMS", "字段类型错误");
         } catch (const std::exception&) {
             return errorLine(id, "INTERNAL_ERROR", "内部错误");
         }
     }
 
-    std::optional<std::string> dispatch(const std::string& cmd, const Json& params, const std::string& id) {
+    std::optional<Json> dispatch(const std::string& cmd, const Json& params, const std::string& id) {
         if (cmd == "system.ping") {
             rejectUnknown(params, {});
-            return std::string("{\"pong\":true}");
+            return Json{{"pong", true}};
         }
         if (cmd == "system.version") {
             rejectUnknown(params, {});
-            std::string logVersion = "null";
+            Json logVersion = nullptr;
 #ifdef VISUALINSPECTION_HAS_VILOG
-            logVersion = escape(vi::log::version());
+            logVersion = vi::log::version();
 #endif
-            return std::string("{\"protocol\":1,\"coreVersion\":") + escape(vi::core::VICore::version()) +
-                   ",\"logVersion\":" + logVersion + "}";
+            return Json{{"protocol", 1}, {"coreVersion", vi::core::VICore::version()}, {"logVersion", logVersion}};
         }
         if (cmd == "system.status") {
             rejectUnknown(params, {});
             const auto status = core.status();
-            std::ostringstream out;
-            out << "{\"currentProjectId\":" << (status.currentProjectId ? escape(std::to_string(*status.currentProjectId)) : "null")
-                << ",\"openProjectCount\":" << status.openProjectCount
-                << ",\"activeRunId\":" << (status.activeRunId ? escape(std::to_string(*status.activeRunId)) : "null")
-                << ",\"logEnabled\":" << (logger ? "true" : "false") << '}';
-            return out.str();
+            return Json{{"currentProjectId", optionalId(status.currentProjectId)},
+                        {"openProjectCount", status.openProjectCount}, {"activeRunId", optionalId(status.activeRunId)},
+                        {"logEnabled", logger != nullptr}};
+        }
+        if (cmd == "system.settings") {
+            rejectUnknown(params, {});
+            const auto s = core.settings();
+            return Json{{"runtimeVersion", s.runtimeVersion}, {"listenHost", s.listenHost}, {"listenPort", s.listenPort},
+                        {"projectDirectory", s.projectDirectory}, {"logEnabled", s.logEnabled}, {"logConfig", s.logConfig}};
+        }
+        if (cmd == "variable.types") {
+            rejectUnknown(params, {});
+            Json types = Json::array();
+            for (const auto& type : core.variableTypes()) {
+                types.push_back(Json{{"type", type.type}, {"typeId", static_cast<unsigned>(type.typeId)},
+                    {"category", type.category == vi::core::VITypeCategory::Basic ? "Basic" : "Complex"}});
+            }
+            return Json{{"types", std::move(types)}};
         }
         const bool allowedWhileRunning = cmd.rfind("run.", 0) == 0 || cmd.rfind("log.", 0) == 0 ||
             cmd == "project.list" || cmd == "project.current" || cmd == "task.list" || cmd == "task.get" ||
@@ -1036,146 +680,119 @@ struct VIProtocol::Impl {
         return parseId(requireString(params, "projectId"));
     }
 
-    std::optional<std::string> projectCommand(const std::string& cmd, const Json& params) {
+    std::optional<Json> projectCommand(const std::string& cmd, const Json& params) {
         if (cmd == "project.create") {
             rejectUnknown(params, {"name"});
-            return std::string("{\"projectId\":") + escape(std::to_string(core.createProject(requireString(params, "name")))) + "}";
+            return Json{{"projectId", std::to_string(core.createProject(requireString(params, "name")))}};
         }
         if (cmd == "project.open") {
             rejectUnknown(params, {"path"});
             const auto path = resolveProject(requireString(params, "path"));
-            return std::string("{\"projectId\":") + escape(std::to_string(core.openProject(path))) + "}";
+            return Json{{"projectId", std::to_string(core.openProject(path))}};
         }
         if (cmd == "project.list") {
             rejectUnknown(params, {});
             const auto status = core.status();
-            std::ostringstream out;
-            out << "{\"currentProjectId\":" << (status.currentProjectId ? escape(std::to_string(*status.currentProjectId)) : "null")
-                << ",\"projects\":[";
-            const auto projects = core.listProjects();
-            for (std::size_t i = 0; i < projects.size(); ++i) {
-                if (i) out << ',';
-                out << "{\"projectId\":" << escape(std::to_string(projects[i].projectId))
-                    << ",\"name\":" << escape(projects[i].name) << '}';
+            Json projects = Json::array();
+            for (const auto& project : core.listProjects()) {
+                projects.push_back(Json{{"projectId", std::to_string(project.projectId)}, {"name", project.name}});
             }
-            out << "]}";
-            return out.str();
+            return Json{{"currentProjectId", optionalId(status.currentProjectId)}, {"projects", std::move(projects)}};
         }
         if (cmd == "project.current") {
             rejectUnknown(params, {});
             const auto view = core.currentProject();
-            if (!view) return std::string("{\"project\":null}");
-            std::ostringstream out;
-            out << "{\"project\":{\"projectId\":" << escape(std::to_string(view->projectId))
-                << ",\"name\":" << escape(view->name)
-                << ",\"path\":" << (view->path ? escape(relativeProject(*view->path)) : "null")
-                << ",\"dirty\":" << (view->dirty ? (*view->dirty ? "true" : "false") : "null")
-                << ",\"running\":" << (view->running ? "true" : "false")
-                << ",\"taskCount\":" << view->taskCount << "}}";
-            return out.str();
+            if (!view) return Json{{"project", nullptr}};
+            Json project = {{"projectId", std::to_string(view->projectId)}, {"name", view->name},
+                            {"path", view->path ? Json(relativeProject(*view->path)) : Json(nullptr)},
+                            {"dirty", view->dirty ? Json(*view->dirty) : Json(nullptr)},
+                            {"running", view->running}, {"taskCount", view->taskCount}};
+            return Json{{"project", std::move(project)}};
         }
         if (cmd == "project.switch") {
             rejectUnknown(params, {"projectId"});
             const auto id = projectId(params);
             core.switchProject(id);
-            return std::string("{\"projectId\":") + escape(std::to_string(id)) + "}";
+            return Json{{"projectId", std::to_string(id)}};
         }
         if (cmd == "project.rename") {
             rejectUnknown(params, {"projectId", "name"});
             core.renameProject(projectId(params), requireString(params, "name"));
-            return std::string("{}");
+            return Json::object();
         }
         if (cmd == "project.saveAs") {
             rejectUnknown(params, {"projectId", "path", "overwrite"});
             const auto path = resolveProject(requireString(params, "path"));
             const auto saved = core.saveProjectAs(projectId(params), path, optionalBool(params, "overwrite", false));
-            return std::string("{\"path\":") + escape(relativeProject(saved)) + ",\"dirty\":false}";
+            return Json{{"path", relativeProject(saved)}, {"dirty", false}};
         }
         if (cmd == "project.save") {
             rejectUnknown(params, {"projectId"});
             const auto saved = core.saveProject(projectId(params));
-            return std::string("{\"path\":") + escape(relativeProject(saved)) + ",\"dirty\":false}";
+            return Json{{"path", relativeProject(saved)}, {"dirty", false}};
         }
         if (cmd == "project.close") {
             rejectUnknown(params, {"projectId", "discardUnsavedChanges"});
             const auto current = core.closeProject(projectId(params), optionalBool(params, "discardUnsavedChanges", false));
-            return std::string("{\"currentProjectId\":") + (current ? escape(std::to_string(*current)) : "null") + "}";
+            return Json{{"currentProjectId", optionalId(current)}};
         }
         if (cmd == "project.metadata.list") {
             rejectUnknown(params, {"projectId"});
-            std::ostringstream out;
-            out << "{\"keys\":[";
-            const auto keys = core.metadataKeys(projectId(params));
-            for (std::size_t i = 0; i < keys.size(); ++i) {
-                if (i) out << ',';
-                out << escape(keys[i]);
-            }
-            out << "]}";
-            return out.str();
+            return Json{{"keys", core.metadataKeys(projectId(params))}};
         }
         if (cmd == "project.metadata.get") {
             rejectUnknown(params, {"projectId", "key"});
             const auto value = core.metadata(projectId(params), requireString(params, "key"));
             if (value.binary) {
-                return std::string("{\"value\":{\"base64\":") + escape(base64Encode(value.bytes)) + "}}";
+                return Json{{"value", Json{{"base64", base64Encode(value.bytes)}}}};
             }
-            return std::string("{\"value\":{\"text\":") + escape(value.text) + "}}";
+            return Json{{"value", Json{{"text", value.text}}}};
         }
         if (cmd == "project.metadata.set") {
             rejectUnknown(params, {"projectId", "key", "value"});
-            const auto* value = params.field("value");
-            if (!value || value->kind != Json::Kind::Object) {
+            const auto* value = lookup(params, "value");
+            if (!value || !value->is_object()) {
                 throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "元数据值无效", {}});
             }
             vi::core::VIMetadataValue metadata;
-            if (value->field("text") && value->object.size() == 1) {
-                if (value->field("text")->kind != Json::Kind::String) {
+            if (value->contains("text") && value->size() == 1) {
+                if (!value->at("text").is_string()) {
                     throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "元数据值无效", {}});
                 }
-                metadata.text = value->field("text")->text;
-            } else if (value->field("base64") && value->object.size() == 1) {
+                metadata.text = value->at("text").get_ref<const std::string&>();
+            } else if (value->contains("base64") && value->size() == 1) {
                 metadata.binary = true;
-                metadata.bytes = base64Decode(value->field("base64")->text);
+                metadata.bytes = base64Decode(value->at("base64").get_ref<const std::string&>());
             } else {
                 throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "元数据值无效", {}});
             }
             core.setMetadata(projectId(params), requireString(params, "key"), std::move(metadata));
-            return std::string("{}");
+            return Json::object();
         }
         if (cmd == "project.metadata.remove") {
             rejectUnknown(params, {"projectId", "key"});
             core.removeMetadata(projectId(params), requireString(params, "key"));
-            return std::string("{}");
+            return Json::object();
         }
         throw vi::core::VIFault(vi::core::VIError{"UNKNOWN_COMMAND", "未知指令", {}});
     }
 
-    std::string taskJson(const vi::core::VITaskView& task) {
-        std::ostringstream out;
-        out << "{\"taskId\":" << escape(task.taskId) << ",\"index\":" << task.index
-            << ",\"selected\":" << (task.selected ? "true" : "false")
-            << ",\"nodeCount\":" << task.nodeCount
-            << ",\"running\":" << (task.running ? "true" : "false") << '}';
-        return out.str();
+    Json taskJson(const vi::core::VITaskView& task) {
+        return Json{{"taskId", task.taskId}, {"index", task.index}, {"selected", task.selected},
+                    {"nodeCount", task.nodeCount}, {"running", task.running}};
     }
 
-    std::optional<std::string> taskCommand(const std::string& cmd, const Json& params) {
+    std::optional<Json> taskCommand(const std::string& cmd, const Json& params) {
         if (cmd == "task.create") {
             rejectUnknown(params, {"projectId", "taskId"});
             core.createTask(projectId(params), requireString(params, "taskId"));
-            return std::string("{}");
+            return Json::object();
         }
         if (cmd == "task.list") {
             rejectUnknown(params, {"projectId"});
-            std::ostringstream out;
-            out << "{\"tasks\":[";
-            const auto tasks = core.listTasks(projectId(params));
-            for (std::size_t i = 0; i < tasks.size(); ++i) {
-                if (i) out << ',';
-                out << taskJson(tasks[i]);
-            }
-            out << "]}";
-            return out.str();
+            Json tasks = Json::array();
+            for (const auto& task : core.listTasks(projectId(params))) tasks.push_back(taskJson(task));
+            return Json{{"tasks", std::move(tasks)}};
         }
         if (cmd == "task.get") {
             rejectUnknown(params, {"projectId", "taskId"});
@@ -1188,85 +805,82 @@ struct VIProtocol::Impl {
                 throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "任务下标无效", {{"field", "params.index"}}});
             }
             core.moveTask(projectId(params), requireString(params, "taskId"), static_cast<std::size_t>(index));
-            return std::string("{}");
+            return Json::object();
         }
         if (cmd == "task.setSelected") {
             rejectUnknown(params, {"projectId", "taskId", "selected"});
-            if (!params.field("selected")) {
+            if (!params.contains("selected")) {
                 throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "缺少 selected", {{"field", "params.selected"}}});
             }
             core.setTaskSelected(projectId(params), requireString(params, "taskId"), optionalBool(params, "selected", true));
-            return std::string("{}");
+            return Json::object();
         }
         if (cmd == "task.remove") {
             rejectUnknown(params, {"projectId", "taskId"});
             core.removeTask(projectId(params), requireString(params, "taskId"));
-            return std::string("{}");
+            return Json::object();
         }
         if (cmd == "task.initialize") {
             rejectUnknown(params, {"projectId", "taskId"});
             core.initializeTask(projectId(params), requireString(params, "taskId"));
-            return std::string("{}");
+            return Json::object();
         }
         if (cmd == "task.release") {
             rejectUnknown(params, {"projectId", "taskId"});
             core.releaseTask(projectId(params), requireString(params, "taskId"));
-            return std::string("{}");
+            return Json::object();
         }
         if (cmd == "task.missingNodes") {
             rejectUnknown(params, {"projectId", "taskId"});
-            std::ostringstream out;
-            out << "{\"missing\":[";
-            const auto missing = core.missingNodes(projectId(params), requireString(params, "taskId"));
-            for (std::size_t i = 0; i < missing.size(); ++i) {
-                if (i) out << ',';
-                out << "{\"nodeId\":" << escape(missing[i].nodeId) << ",\"typeKey\":" << escape(missing[i].typeKey) << '}';
+            Json missing = Json::array();
+            for (const auto& node : core.missingNodes(projectId(params), requireString(params, "taskId"))) {
+                missing.push_back(Json{{"nodeId", node.nodeId}, {"typeKey", node.typeKey}});
             }
-            out << "]}";
-            return out.str();
+            return Json{{"missing", std::move(missing)}};
         }
         throw vi::core::VIFault(vi::core::VIError{"UNKNOWN_COMMAND", "未知指令", {}});
     }
 
-    std::string nodeJson(const vi::core::VINodeView& node) {
-        std::ostringstream out;
-        out << "{\"nodeId\":" << escape(node.nodeId) << ",\"index\":" << node.index
-            << ",\"typeKey\":" << escape(node.typeKey) << ",\"name\":" << escape(node.name)
-            << ",\"state\":" << escape(node.state) << '}';
-        return out.str();
+    Json nodeJson(const vi::core::VINodeView& node) {
+        return Json{{"nodeId", node.nodeId}, {"index", node.index}, {"typeKey", node.typeKey},
+                    {"name", node.name}, {"state", node.state}};
     }
 
-    std::optional<std::string> nodeCommand(const std::string& cmd, const Json& params) {
+    std::optional<Json> nodeCommand(const std::string& cmd, const Json& params) {
         if (cmd == "node.types") {
             rejectUnknown(params, {});
-            std::ostringstream out;
-            out << "{\"typeKeys\":[";
-            const auto keys = core.nodeTypes();
-            for (std::size_t i = 0; i < keys.size(); ++i) {
-                if (i) out << ',';
-                out << escape(keys[i]);
+            auto encodeSlots = [](const auto& slots) {
+                Json result = Json::array();
+                for (const auto& slot : slots) {
+                    result.push_back(Json{{"slot", slot.slot}, {"name", slot.name},
+                                          {"type", slot.type}, {"required", slot.required}});
+                }
+                return result;
+            };
+            Json groups = Json::array();
+            for (const auto& group : core.nodeTypes()) {
+                Json types = Json::array();
+                for (const auto& node : group.types) {
+                    types.push_back(Json{{"typeKey", node.typeKey}, {"name", node.name},
+                                         {"inputs", encodeSlots(node.inputs)}, {"outputs", encodeSlots(node.outputs)}});
+                }
+                groups.push_back(Json{{"groupId", group.groupId}, {"name", group.name}, {"types", std::move(types)}});
             }
-            out << "],\"inputCount\":256,\"outputCount\":256}";
-            return out.str();
+            return Json{{"groups", std::move(groups)}};
         }
         if (cmd == "node.create") {
             rejectUnknown(params, {"projectId", "taskId", "nodeId", "typeKey", "name"});
-            const auto name = params.field("name") ? requireString(params, "name", true) : std::string{};
+            const auto name = params.contains("name") ? requireString(params, "name", true) : std::string{};
             const auto state = core.createNode(projectId(params), requireString(params, "taskId"),
                                                requireString(params, "nodeId"), requireString(params, "typeKey"), name);
-            return std::string("{\"state\":") + escape(state) + "}";
+            return Json{{"state", state}};
         }
         if (cmd == "node.list") {
             rejectUnknown(params, {"projectId", "taskId"});
-            std::ostringstream out;
-            out << "{\"nodes\":[";
-            const auto nodes = core.listNodes(projectId(params), requireString(params, "taskId"));
-            for (std::size_t i = 0; i < nodes.size(); ++i) {
-                if (i) out << ',';
-                out << nodeJson(nodes[i]);
-            }
-            out << "]}";
-            return out.str();
+            Json nodes = Json::array();
+            for (const auto& node : core.listNodes(projectId(params), requireString(params, "taskId")))
+                nodes.push_back(nodeJson(node));
+            return Json{{"nodes", std::move(nodes)}};
         }
         if (cmd == "node.get") {
             rejectUnknown(params, {"projectId", "taskId", "nodeId"});
@@ -1276,7 +890,7 @@ struct VIProtocol::Impl {
             rejectUnknown(params, {"projectId", "taskId", "nodeId", "name"});
             core.renameNode(projectId(params), requireString(params, "taskId"), requireString(params, "nodeId"),
                             requireString(params, "name", true));
-            return std::string("{}");
+            return Json::object();
         }
         if (cmd == "node.move") {
             rejectUnknown(params, {"projectId", "taskId", "nodeId", "index"});
@@ -1286,26 +900,26 @@ struct VIProtocol::Impl {
             }
             core.moveNode(projectId(params), requireString(params, "taskId"), requireString(params, "nodeId"),
                           static_cast<std::size_t>(index));
-            return std::string("{}");
+            return Json::object();
         }
         if (cmd == "node.remove") {
             rejectUnknown(params, {"projectId", "taskId", "nodeId"});
             core.removeNode(projectId(params), requireString(params, "taskId"), requireString(params, "nodeId"));
-            return std::string("{}");
+            return Json::object();
         }
         if (cmd == "node.initialize") {
             rejectUnknown(params, {"projectId", "taskId", "nodeId"});
             core.initializeNode(projectId(params), requireString(params, "taskId"), requireString(params, "nodeId"));
-            return std::string("{}");
+            return Json::object();
         }
         if (cmd == "node.release") {
             rejectUnknown(params, {"projectId", "taskId", "nodeId"});
             core.releaseNode(projectId(params), requireString(params, "taskId"), requireString(params, "nodeId"));
-            return std::string("{}");
+            return Json::object();
         }
         if (cmd == "node.bind") {
             rejectUnknown(params, {"projectId", "taskId", "nodeId", "direction", "slot", "variable"});
-            const auto* variable = params.field("variable");
+            const auto* variable = lookup(params, "variable");
             if (!variable) throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "缺少变量", {}});
             requireObject(*variable);
             vi::core::VIVariableScope scope;
@@ -1325,7 +939,7 @@ struct VIProtocol::Impl {
             core.bindNode(projectId(params), requireString(params, "taskId"), requireString(params, "nodeId"),
                           requireString(params, "direction"), static_cast<std::size_t>(slot),
                           scope, parseId(requireString(*variable, "variableId")));
-            return std::string("{}");
+            return Json::object();
         }
         if (cmd == "node.unbind") {
             rejectUnknown(params, {"projectId", "taskId", "nodeId", "direction", "slot"});
@@ -1335,24 +949,20 @@ struct VIProtocol::Impl {
             }
             core.unbindNode(projectId(params), requireString(params, "taskId"), requireString(params, "nodeId"),
                             requireString(params, "direction"), static_cast<std::size_t>(slot));
-            return std::string("{}");
+            return Json::object();
         }
         if (cmd == "node.bindings") {
             rejectUnknown(params, {"projectId", "taskId", "nodeId"});
-            std::ostringstream out;
-            out << "{\"bindings\":[";
-            const auto bindings = core.bindings(projectId(params), requireString(params, "taskId"), requireString(params, "nodeId"));
-            for (std::size_t i = 0; i < bindings.size(); ++i) {
-                if (i) out << ',';
-                out << "{\"direction\":" << escape(bindings[i].direction) << ",\"slot\":" << bindings[i].slot
-                    << ",\"variable\":{\"scope\":" << escape(bindings[i].scope.project ? "project" : "task");
-                if (!bindings[i].scope.project) {
-                    out << ",\"taskId\":" << escape(bindings[i].scope.taskId);
-                }
-                out << ",\"variableId\":" << escape(std::to_string(bindings[i].variableId)) << "}}";
+            Json bindings = Json::array();
+            for (const auto& binding : core.bindings(projectId(params), requireString(params, "taskId"),
+                                                       requireString(params, "nodeId"))) {
+                Json variable = {{"scope", binding.scope.project ? "project" : "task"},
+                                 {"variableId", std::to_string(binding.variableId)}};
+                if (!binding.scope.project) variable["taskId"] = binding.scope.taskId;
+                bindings.push_back(Json{{"direction", binding.direction}, {"slot", binding.slot},
+                                        {"variable", std::move(variable)}});
             }
-            out << "]}";
-            return out.str();
+            return Json{{"bindings", std::move(bindings)}};
         }
         throw vi::core::VIFault(vi::core::VIError{"UNKNOWN_COMMAND", "未知指令", {}});
     }
@@ -1362,80 +972,67 @@ struct VIProtocol::Impl {
         const auto name = requireString(params, "scope");
         scope.project = name == "project";
         if (!scope.project && name != "task") throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "作用域无效", {}});
-        if (scope.project && params.field("taskId")) throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "工程变量不能带任务编号", {}});
+        if (scope.project && params.contains("taskId")) throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "工程变量不能带任务编号", {}});
         if (!scope.project) scope.taskId = requireString(params, "taskId");
         return scope;
     }
 
-    std::optional<std::string> variableCommand(const std::string& cmd, const Json& params) {
+    std::optional<Json> variableCommand(const std::string& cmd, const Json& params) {
         if (cmd == "variable.create") {
             rejectUnknown(params, {"projectId", "scope", "taskId", "name", "type", "temporary", "value"});
             const auto type = parseType(requireString(params, "type"));
-            const auto* value = params.field("value");
+            const auto* value = lookup(params, "value");
             if (!value) throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "缺少变量值", {}});
             const auto id = core.createVariable(projectId(params), scopeOf(params), requireString(params, "name"),
                                                 type, parseValue(type, *value, 0), optionalBool(params, "temporary", false));
-            return std::string("{\"variableId\":") + escape(std::to_string(id)) + "}";
+            return Json{{"variableId", std::to_string(id)}};
         }
         if (cmd == "variable.list") {
             rejectUnknown(params, {"projectId", "scope", "taskId"});
-            std::ostringstream out;
-            out << "{\"variables\":[";
-            const auto variables = core.listVariables(projectId(params), scopeOf(params));
-            for (std::size_t i = 0; i < variables.size(); ++i) {
-                if (i) out << ',';
-                out << "{\"variableId\":" << escape(std::to_string(variables[i].variableId))
-                    << ",\"name\":" << escape(variables[i].name)
-                    << ",\"type\":" << escape(typeName(variables[i].type))
-                    << ",\"temporary\":" << (variables[i].temporary ? "true" : "false") << '}';
+            Json variables = Json::array();
+            for (const auto& variable : core.listVariables(projectId(params), scopeOf(params))) {
+                variables.push_back(Json{{"variableId", std::to_string(variable.variableId)}, {"name", variable.name},
+                                         {"type", typeName(variable.type)}, {"temporary", variable.temporary}});
             }
-            out << "]}";
-            return out.str();
+            return Json{{"variables", std::move(variables)}};
         }
         if (cmd == "variable.get") {
             rejectUnknown(params, {"projectId", "scope", "taskId", "variableId", "name"});
             std::optional<std::uint64_t> id;
             std::optional<std::string> name;
-            if (params.field("variableId") && params.field("name")) {
+            if (params.contains("variableId") && params.contains("name")) {
                 throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "变量编号和名称只能选一个", {}});
             }
-            if (params.field("variableId")) id = parseId(requireString(params, "variableId"));
+            if (params.contains("variableId")) id = parseId(requireString(params, "variableId"));
             else name = requireString(params, "name");
             const auto view = core.variable(projectId(params), scopeOf(params), id, name);
-            std::ostringstream out;
-            out << "{\"variableId\":" << escape(std::to_string(view.variableId))
-                << ",\"name\":" << escape(view.name)
-                << ",\"type\":" << escape(typeName(view.type))
-                << ",\"temporary\":" << (view.temporary ? "true" : "false")
-                << ",\"value\":" << encodeValue(view.value);
-            if (view.initialValue) {
-                out << ",\"initialValue\":" << encodeValue(*view.initialValue);
-            }
-            out << '}';
-            return out.str();
+            Json result = {{"variableId", std::to_string(view.variableId)}, {"name", view.name},
+                           {"type", typeName(view.type)}, {"temporary", view.temporary}, {"value", encodeValue(view.value)}};
+            if (view.initialValue) result["initialValue"] = encodeValue(*view.initialValue);
+            return result;
         }
         if (cmd == "variable.rename") {
             rejectUnknown(params, {"projectId", "scope", "taskId", "variableId", "name"});
             core.renameVariable(projectId(params), scopeOf(params), parseId(requireString(params, "variableId")),
                                 requireString(params, "name"));
-            return std::string("{}");
+            return Json::object();
         }
         if (cmd == "variable.setValue" || cmd == "variable.setInitialValue") {
             rejectUnknown(params, {"projectId", "scope", "taskId", "variableId", "value"});
             const auto scope = scopeOf(params);
             const auto id = parseId(requireString(params, "variableId"));
             const auto current = core.variable(projectId(params), scope, id, std::nullopt);
-            const auto* value = params.field("value");
+            const auto* value = lookup(params, "value");
             if (!value) throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "缺少变量值", {}});
             auto parsed = parseValue(current.type, *value, 0);
             if (cmd == "variable.setValue") core.setVariableValue(projectId(params), scope, id, std::move(parsed));
             else core.setVariableInitialValue(projectId(params), scope, id, std::move(parsed));
-            return std::string("{}");
+            return Json::object();
         }
         if (cmd == "variable.remove") {
             rejectUnknown(params, {"projectId", "scope", "taskId", "variableId"});
             core.removeVariable(projectId(params), scopeOf(params), parseId(requireString(params, "variableId")));
-            return std::string("{}");
+            return Json::object();
         }
         throw vi::core::VIFault(vi::core::VIError{"UNKNOWN_COMMAND", "未知指令", {}});
     }
@@ -1447,19 +1044,20 @@ struct VIProtocol::Impl {
         throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "执行模式无效", {}});
     }
 
-    std::optional<std::string> runCommand(const std::string& cmd, const Json& params, const std::string& id) {
+    std::optional<Json> runCommand(const std::string& cmd, const Json& params, const std::string& id) {
         if (cmd == "project.run") {
             rejectUnknown(params, {"projectId", "mode"});
-            return std::string("{\"runId\":") + escape(std::to_string(core.runProject(projectId(params), loopMode(params)))) + "}";
+            return Json{{"runId", std::to_string(core.runProject(projectId(params), loopMode(params)))}};
         }
         if (cmd == "task.run") {
             rejectUnknown(params, {"projectId", "taskId", "mode"});
-            return std::string("{\"runId\":") + escape(std::to_string(core.runTask(projectId(params), requireString(params, "taskId"), loopMode(params)))) + "}";
+            return Json{{"runId", std::to_string(core.runTask(projectId(params), requireString(params, "taskId"), loopMode(params)))}};
         }
         if (cmd == "node.run") {
             rejectUnknown(params, {"projectId", "taskId", "nodeId", "mode"});
-            return std::string("{\"runId\":") + escape(std::to_string(
-                core.runNode(projectId(params), requireString(params, "taskId"), requireString(params, "nodeId"), loopMode(params)))) + "}";
+            auto runId = core.runNode(projectId(params), requireString(params, "taskId"),
+                                      requireString(params, "nodeId"), loopMode(params));
+            return Json{{"runId", std::to_string(runId)}};
         }
         if (cmd == "run.status") {
             rejectUnknown(params, {"runId"});
@@ -1472,8 +1070,7 @@ struct VIProtocol::Impl {
         if (cmd == "run.latest") {
             rejectUnknown(params, {});
             const auto latest = core.latestRun();
-            if (!latest) return std::string("{\"run\":null}");
-            return std::string("{\"run\":") + encodeRun(*latest, true) + "}";
+            return Json{{"run", latest ? encodeRun(*latest, true) : Json(nullptr)}};
         }
         if (cmd == "run.wait") {
             rejectUnknown(params, {"runId", "timeoutMs"});
@@ -1484,12 +1081,7 @@ struct VIProtocol::Impl {
             const auto status = core.runStatus(runId);
             const bool done = status.state != "running" && status.state != "stopping";
             if (done || timeout == 0) {
-                std::ostringstream out;
-                out << "{\"runId\":" << escape(std::to_string(runId))
-                    << ",\"state\":" << escape(status.state)
-                    << ",\"timedOut\":" << (!done && timeout == 0 ? "true" : "false")
-                    << ",\"error\":" << (status.error ? encodeError(*status.error) : "null") << '}';
-                return out.str();
+                return waitResult(status, !done);
             }
             waiting = Wait{id, runId, std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout)};
             return std::nullopt;
@@ -1497,7 +1089,7 @@ struct VIProtocol::Impl {
         throw vi::core::VIFault(vi::core::VIError{"UNKNOWN_COMMAND", "未知指令", {}});
     }
 
-    std::optional<std::string> logCommand(const std::string& cmd, const Json& params) {
+    std::optional<Json> logCommand(const std::string& cmd, const Json& params) {
 #ifndef VISUALINSPECTION_HAS_VILOG
         (void)cmd;
         (void)params;
@@ -1505,14 +1097,9 @@ struct VIProtocol::Impl {
 #else
         if (!logger) throw vi::core::VIFault(vi::core::VIError{"NOT_SUPPORTED", "日志模块未启用", {}});
         auto encodeSettings = [](const vi::log::VILogSettings& settings) {
-            std::ostringstream out;
-            out << "{\"level\":" << escape(settings.level)
-                << ",\"console\":" << (settings.console ? "true" : "false")
-                << ",\"file\":" << escape(settings.file)
-                << ",\"directory_roll\":" << escape(settings.directoryRoll)
-                << ",\"max_bytes\":" << escape(settings.maxBytes)
-                << ",\"max_files\":" << settings.maxFiles << '}';
-            return out.str();
+            return Json{{"level", settings.level}, {"console", settings.console}, {"file", settings.file},
+                        {"directory_roll", settings.directoryRoll}, {"max_bytes", settings.maxBytes},
+                        {"max_files", settings.maxFiles}};
         };
         try {
             if (cmd == "log.get") {
@@ -1525,20 +1112,20 @@ struct VIProtocol::Impl {
             }
             if (cmd == "log.update") {
                 rejectUnknown(params, {"changes"});
-                const auto* changes = params.field("changes");
-                if (!changes || changes->kind != Json::Kind::Object || changes->object.empty()) {
+                const auto* changes = lookup(params, "changes");
+                if (!changes || !changes->is_object() || changes->empty()) {
                     throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "日志变更不能为空", {}});
                 }
                 rejectUnknown(*changes, {"level", "console", "file", "directory_roll", "max_bytes", "max_files"});
                 vi::log::VILogUpdate update;
-                if (changes->field("level")) update.level = requireString(*changes, "level");
-                if (changes->field("console")) update.console = optionalBool(*changes, "console", true);
-                if (changes->field("file")) {
+                if (changes->contains("level")) update.level = requireString(*changes, "level");
+                if (changes->contains("console")) update.console = optionalBool(*changes, "console", true);
+                if (changes->contains("file")) {
                     update.file = resolveLog(requireString(*changes, "file"));
                 }
-                if (changes->field("directory_roll")) update.directoryRoll = requireString(*changes, "directory_roll");
-                if (changes->field("max_bytes")) update.maxBytes = requireString(*changes, "max_bytes");
-                if (changes->field("max_files")) update.maxFiles = static_cast<std::size_t>(parseIndex(*changes, "max_files"));
+                if (changes->contains("directory_roll")) update.directoryRoll = requireString(*changes, "directory_roll");
+                if (changes->contains("max_bytes")) update.maxBytes = requireString(*changes, "max_bytes");
+                if (changes->contains("max_files")) update.maxFiles = static_cast<std::size_t>(parseIndex(*changes, "max_files"));
                 return encodeSettings(logger->update(update));
             }
             if (cmd == "log.write") {
@@ -1554,7 +1141,7 @@ struct VIProtocol::Impl {
                 else if (level == "critical") mapped = vi::log::Level::critical;
                 else throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "日志级别无效", {}});
                 logger->write(mapped, "client: " + message, __FILE__, __LINE__);
-                return std::string("{}");
+                return Json::object();
             }
         } catch (const vi::core::VIFault&) {
             throw;
@@ -1619,12 +1206,8 @@ std::vector<std::string> VIProtocol::poll() {
         if (!done && !timeout) {
             return replies;
         }
-        std::ostringstream out;
-        out << "{\"runId\":" << escape(std::to_string(impl_->waiting->runId))
-            << ",\"state\":" << escape(status.state)
-            << ",\"timedOut\":" << (!done && timeout ? "true" : "false")
-            << ",\"error\":" << (status.error ? encodeError(*status.error) : "null") << '}';
-        replies.push_back(okLine(impl_->waiting->id, out.str()));
+        replies.push_back(okLine(impl_->waiting->id, waitResult(status, !done)));
+
         impl_->waiting.reset();
     } catch (const vi::core::VIFault& fault) {
         replies.push_back(errorLine(impl_->waiting->id, fault.error().code, fault.error().message, fault.error().details));

@@ -22,7 +22,7 @@ public:
     std::vector<std::string> nodeTypes() const;
     const VITask::Factories& factories() const noexcept { return factories_; }
     void createProject(std::string name);
-    void openProject(const std::filesystem::path& path);
+    void openProject(const std::filesystem::path& path, const VITask::Factories* allowed = nullptr);
     void switchProject(VIProjectId id);
     void closeProject(bool discardUnsavedChanges = false);
     void saveProject();
@@ -46,7 +46,7 @@ private:
 
     Entry& currentEntry();
     VIProjectId findByPath(const std::filesystem::path& path) const;
-    void activateNew(VIProjectSnapshot data, std::filesystem::path path);
+    void activateNew(VIProjectSnapshot data, std::filesystem::path path, const VITask::Factories* allowed = nullptr);
 
     VITask::Factories factories_;
     vi::log::VILogger* logger_ = nullptr;

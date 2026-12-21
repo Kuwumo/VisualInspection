@@ -13,6 +13,39 @@
 #include <vector>
 
 namespace vi::core {
+struct VISlotView {
+    unsigned slot;
+    std::string name;
+    std::string type;
+    bool required;
+};
+
+struct VINodeTypeView {
+    std::string typeKey;
+    std::string name;
+    std::vector<VISlotView> inputs, outputs;
+};
+
+struct VINodeGroupView {
+    std::string groupId;
+    std::string name;
+    std::vector<VINodeTypeView> types;
+};
+
+struct VIVariableTypeView {
+    std::string type;
+    VITypeId typeId;
+    VITypeCategory category;
+};
+
+struct VIToolboxSettings {
+    std::string runtimeVersion, listenHost;
+    std::uint16_t listenPort;
+    std::string projectDirectory;
+    bool logEnabled;
+    std::string logConfig;
+};
+
 struct VIError {
     std::string code;
     std::string message;

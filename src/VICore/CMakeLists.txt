@@ -1,5 +1,7 @@
 # 动态库和单元测试复用内部实现，内部类无需导出。
 add_library(VICoreInternal OBJECT
+    VIToolbox.cpp
+    VIToolbox.h
     VIVariableManager.cpp
     VIVariableManager.h
     VIVariableCodec.cpp
@@ -30,7 +32,22 @@ target_link_libraries(VICore PUBLIC VIBase::VIBase)
 
 # 对使用公开头文件的目标传递 C++17 要求。版本宏仅用于编译 VICore。
 target_compile_features(VICore PUBLIC cxx_std_17)
-target_compile_definitions(VICore PRIVATE VISUALINSPECTION_CORE_VERSION="0.0.2.0")
+set(CORE_VERSION "0.0.3.0")
+target_compile_definitions(VICore PRIVATE VISUALINSPECTION_CORE_VERSION="${CORE_VERSION}")
+target_include_directories(VICoreInternal PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+
+configure_file(toolbox.sql.in toolbox.sql @ONLY)
+add_executable(VIToolboxBuilder ToolboxBuilder.cpp)
+target_link_libraries(VIToolboxBuilder PRIVATE vi_sqlite3)
+target_compile_features(VIToolboxBuilder PRIVATE cxx_std_17)
+set_target_properties(VIToolboxBuilder PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
+set(toolbox_file "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/toolbox.viconf")
+add_custom_command(OUTPUT "${toolbox_file}"
+    COMMAND VIToolboxBuilder "${CMAKE_CURRENT_BINARY_DIR}/toolbox.sql" "${toolbox_file}"
+    DEPENDS VIToolboxBuilder "${CMAKE_CURRENT_BINARY_DIR}/toolbox.sql"
+    VERBATIM)
+add_custom_target(default_toolbox DEPENDS "${toolbox_file}")
+add_dependencies(VisualInspection default_toolbox)
 
 # 仅导出 VICore 类，隐藏内部实现及内联符号。
 set_target_properties(VICore PROPERTIES

@@ -1,7 +1,7 @@
 // 作者：YJ
 // 修改时间：2026-12-18
 
-#include "VITcpTestSupport.h"
+#include "ToolboxFixture.h"
 
 #ifdef VISUALINSPECTION_HAS_VILOG
 #include "VILog/VILogger.h"
@@ -138,6 +138,7 @@ void runtime() {
     const auto work = makeWork("vi-service-runtime");
     {
     vi::core::VICore core;
+    core.loadToolbox(fixture(work));
     core.registerNodeType("probe", &createProbe, &destroyProbe);
 #ifdef VISUALINSPECTION_HAS_VILOG
     std::filesystem::copy_file(VISUALINSPECTION_VILOG_CONF, work / "vilog.conf",
@@ -246,6 +247,17 @@ void runtime() {
     check(contains(call(protocol, R"({"v":1,"id":"b2","cmd":"node.bind","params":{"projectId":"1","taskId":"inspect","nodeId":"check","direction":"output","slot":0,"variable":{"scope":"project","variableId":"18"}}})"),
                    "\"ok\":true"),
           "V7 bind out");
+    for (auto slot : {0u, 1u}) {
+        try {
+            core.bindNode(1, "inspect", "check", "input", slot, {}, 18);
+            check(false, "wrong type or undefined slot accepted");
+        } catch (const vi::core::VIFault& fault) {
+            check(fault.error().code == "INVALID_BINDING", "binding error code");
+        }
+        auto bindings = core.bindings(1, "inspect", "check");
+        check(bindings.size() == 2 && bindings.front().direction == "input" &&
+              bindings.front().variableId == 1, "failed rebind retained input");
+    }
     check(contains(call(protocol, R"({"v":1,"id":"b3","cmd":"node.bind","params":{"projectId":"1","taskId":"inspect","nodeId":"check","direction":"input","slot":256,"variable":{"scope":"task","taskId":"inspect","variableId":"1"}}})"),
                    "INVALID_PARAMS"),
           "V7 slot 256");
@@ -267,6 +279,9 @@ void runtime() {
     check(contains(looped, "runId"), "V9 loop");
     check(contains(call(protocol, R"({"v":1,"id":"r4","cmd":"run.wait","params":{"runId":"2","timeoutMs":0}})"), "\"timedOut\":true"),
           "V9 timeout");
+    check(contains(call(protocol, R"({"v":1,"id":"groups","cmd":"node.types","params":{}})"), "\"groupId\":\"test\""), "busy groups");
+    check(contains(call(protocol, R"({"v":1,"id":"vars","cmd":"variable.types","params":{}})"), "\"typeId\":102"), "busy types");
+    check(contains(call(protocol, R"({"v":1,"id":"settings","cmd":"system.settings","params":{}})"), "\"listenPort\":7777"), "busy settings");
     check(contains(call(protocol, R"({"v":1,"id":"busyedit","cmd":"project.rename","params":{"projectId":"1","name":"busy"}})"), "BUSY"),
           "V8 busy");
     const auto stop = call(protocol, R"({"v":1,"id":"r5","cmd":"run.stop","params":{"runId":"2"}})");

@@ -35,6 +35,7 @@ if(WIN32)
 endif()
 
 if(VISUALINSPECTION_BUILD_VIBASE OR VISUALINSPECTION_BUILD_VICORE)
+    add_subdirectory(deps/nlohmann)
     add_subdirectory(src/VIBase)
 endif()
 

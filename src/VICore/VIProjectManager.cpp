@@ -64,9 +64,9 @@ VIProjectId VIProjectManager::findByPath(const std::filesystem::path& path) cons
     return 0;
 }
 
-void VIProjectManager::activateNew(VIProjectSnapshot data, std::filesystem::path path) {
+void VIProjectManager::activateNew(VIProjectSnapshot data, std::filesystem::path path, const VITask::Factories* allowed) {
     // 文件读取和运行时构造均成功后才切换，原有工程保持原状。
-    auto& entry = projects_.try_emplace(nextId_, std::move(data), std::move(path), factories_).first->second;
+    auto& entry = projects_.try_emplace(nextId_, std::move(data), std::move(path), allowed ? *allowed : factories_).first->second;
     entry.runtime.setLogger(logger_);
     current_ = nextId_++;
 }
@@ -76,14 +76,14 @@ void VIProjectManager::createProject(std::string name) {
     activateNew({{std::move(name), {}, {}}, {}}, {});
 }
 
-void VIProjectManager::openProject(const std::filesystem::path& path) {
+void VIProjectManager::openProject(const std::filesystem::path& path, const VITask::Factories* allowed) {
     auto source = fullPath(path);
     if (auto id = findByPath(source)) {
         switchProject(id);
         return;
     }
     auto data = detail::readProject(source);
-    activateNew(std::move(data), std::move(source));
+    activateNew(std::move(data), std::move(source), allowed);
 }
 
 void VIProjectManager::switchProject(VIProjectId id) {

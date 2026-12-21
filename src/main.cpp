@@ -2,6 +2,10 @@
 // 修改时间：2026-12-18
 
 #include <atomic>
+#include <memory>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #include <chrono>
 #include <csignal>
 #include <filesystem>
@@ -91,16 +95,38 @@ int main() {
         SetConsoleCtrlHandler(onConsoleCtrl, TRUE);
 #endif
         const auto work = std::filesystem::current_path();
-        std::filesystem::create_directories(work / "projects");
-        std::filesystem::create_directories(work / "logs");
-
+#ifdef _WIN32
+        std::wstring executable(32768, L'\0');
+        const auto length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
+        if (!length || length >= executable.size()) throw std::runtime_error("无法定位程序目录");
+        executable.resize(length);
+#elif defined(__APPLE__)
+        uint32_t length = 0;
+        _NSGetExecutablePath(nullptr, &length);
+        std::string executable(length, '\0');
+        if (_NSGetExecutablePath(executable.data(), &length)) throw std::runtime_error("无法定位程序目录");
+        executable = std::filesystem::canonical(executable.c_str()).string();
+#else
+        const auto executable = std::filesystem::read_symlink("/proc/self/exe");
+#endif
         vi::log::VILogger* logger = nullptr;
 #ifdef VISUALINSPECTION_BUILD_VILOG
-        vi::log::VILogger ownedLogger(work / "vilog.conf");
-        logger = &ownedLogger;
-        VI_LOG_INFO(*logger, "检测服务开始启动");
+        std::unique_ptr<vi::log::VILogger> ownedLogger;
 #endif
-        vi::core::VICore core(logger);
+        vi::core::VICore core;
+        core.loadToolbox(std::filesystem::path(executable).parent_path() / "toolbox.viconf");
+        const auto settings = core.settings();
+        std::filesystem::create_directories(work / std::filesystem::u8path(settings.projectDirectory));
+#ifdef VISUALINSPECTION_BUILD_VILOG
+        if (settings.logEnabled) {
+            std::filesystem::create_directories(work / "logs");
+            ownedLogger = std::make_unique<vi::log::VILogger>(work / std::filesystem::u8path(settings.logConfig));
+            logger = ownedLogger.get();
+            core.setLogger(logger);
+            VI_LOG_INFO(*logger, "检测服务开始启动");
+        }
+#endif
+        const auto endpoint = settings.listenHost + ":" + std::to_string(settings.listenPort);
         vi::protocol::VIProtocol protocol(core, logger, work);
 
         Socket listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -109,8 +135,8 @@ int main() {
         }
         sockaddr_in address{};
         address.sin_family = AF_INET;
-        address.sin_port = htons(7777);
-        inet_pton(AF_INET, "127.0.0.1", &address.sin_addr);
+        address.sin_port = htons(settings.listenPort);
+        inet_pton(AF_INET, settings.listenHost.c_str(), &address.sin_addr);
 #ifdef _WIN32
         const int exclusive = 1;
         setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
@@ -120,11 +146,11 @@ int main() {
 #endif
         if (bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 || listen(listener, 1) != 0) {
             closeSocket(listener);
-            throw std::runtime_error("无法监听 127.0.0.1:7777");
+            throw std::runtime_error("无法监听 " + endpoint);
         }
 #ifdef VISUALINSPECTION_BUILD_VILOG
-        VI_LOG_INFO(*logger, "已监听 127.0.0.1:7777");
-        logger->flush();
+        if (logger) VI_LOG_INFO(*logger, "已监听 " + endpoint);
+        if (logger) logger->flush();
 #endif
 
         Socket client = invalidSocket;
@@ -151,13 +177,13 @@ int main() {
                         sendAll(incoming, protocol.busyReply());
                         closeSocket(incoming);
 #ifdef VISUALINSPECTION_BUILD_VILOG
-                        VI_LOG_WARN(*logger, "拒绝第二个控制连接");
+                        if (logger) VI_LOG_WARN(*logger, "拒绝第二个控制连接");
 #endif
                     } else {
                         client = incoming;
                         protocol.disconnect();
 #ifdef VISUALINSPECTION_BUILD_VILOG
-                        VI_LOG_INFO(*logger, "控制连接已建立");
+                        if (logger) VI_LOG_INFO(*logger, "控制连接已建立");
 #endif
                     }
                 }
@@ -170,7 +196,7 @@ int main() {
                     client = invalidSocket;
                     protocol.disconnect();
 #ifdef VISUALINSPECTION_BUILD_VILOG
-                    VI_LOG_INFO(*logger, "控制连接已断开");
+                    if (logger) VI_LOG_INFO(*logger, "控制连接已断开");
 #endif
                 } else {
                     for (const auto& reply : protocol.feed(std::string_view(chunk, static_cast<std::size_t>(received)))) {
@@ -203,13 +229,13 @@ int main() {
             if (view && view->dirty && *view->dirty) {
                 std::cerr << "工程有未保存修改: " << view->name << '\n';
 #ifdef VISUALINSPECTION_BUILD_VILOG
-                VI_LOG_WARN(*logger, "关闭时仍有未保存修改");
+                if (logger) VI_LOG_WARN(*logger, "关闭时仍有未保存修改");
 #endif
             }
         }
 #ifdef VISUALINSPECTION_BUILD_VILOG
-        VI_LOG_INFO(*logger, "检测服务已退出");
-        logger->flush();
+        if (logger) VI_LOG_INFO(*logger, "检测服务已退出");
+        if (logger) logger->flush();
 #endif
 #ifdef _WIN32
         WSACleanup();

@@ -2,7 +2,7 @@
 
 状态：已确认（2026-12-18，按用户指示实现本协议，并采用独立协议模块与日志注入）。工程文件沿用 [SW-001](SW-001-工程存储.md) 和 [VIPR v4](../VIProjectStorage.md)。
 
-共 55 条指令：系统 3 条、工程及元数据 13 条、任务 9 条、节点及绑定 12 条、变量 7 条、执行控制 7 条、日志 4 条。第 2–9 节给出请求、回复和字段约束；首次联调按第 10 节的顺序发送。
+共 57 条指令：系统 4 条、工程及元数据 13 条、任务 9 条、节点及绑定 12 条、变量 8 条、执行控制 7 条、日志 4 条。第 2–9 节给出请求、回复和字段约束；首次联调按第 10 节的顺序发送。
 
 ## 1. 目标与边界
 
@@ -21,8 +21,8 @@
 
 ### 1.2 启动和退出
 
-1. 启用 VICore 时构建 VIProtocol 和 TCP 服务，关闭 VICore 时保留原非服务入口。启用 VILog 时提供工作目录下的 `vilog.conf`（首次部署可复制[示例](../../src/VILog/vilog.conf)，升级不覆盖）；`main` 初始化一个共享日志实例并注入各层。禁用 VILog 时注入空指针，服务仍可启动，所有 `log.*` 返回 `NOT_SUPPORTED`。
-2. 创建 VICore 实例和协议类。宿主在打开任何工程前通过 `VICore::registerNodeType` 注册可信工厂及配对销毁函数。当前 `main` 没有内置算法工厂，因此启动后 `node.types` 返回空列表。新建和恢复节点使用同一注册表并在初始化前把注入的日志对象写入 `VINodeArgs::logger`。没有工厂也可启动。
+1. 启用 VICore 时从可执行文件目录加载 toolbox.viconf，失败则退出。监听端口、工程目录及日志设置来自工具箱。本文使用默认配置。未构建 VILog 或 log_enabled 为 0 时，log.* 返回 NOT_SUPPORTED。
+2. 向 VICore 注入日志后创建协议类。宿主在打开任何工程前通过 `VICore::registerNodeType` 注册可信工厂及配对销毁函数。当前 `main` 没有内置算法工厂，因此启动后 `node.types` 返回空列表。新建和恢复节点使用同一注册表并在初始化前把注入的日志对象写入 `VINodeArgs::logger`。没有工厂也可启动。
 3. 初始化网络并独占绑定端口，开始接收请求。已启用的日志初始化失败、工厂注册失败或端口占用时，报告具体原因，逆序清理并以非零状态退出，不静默改端口。
 4. 本机退出信号触发停止接入、拒绝新请求、取消等待、协作停止并回收执行器。退出不自动覆盖工程文件；对未保存工程给出本地告警，客户端应先保存。关闭连接、销毁工程及节点后，销毁日志实例以排空异步消息，最后卸载节点 DLL。日志队列可能仍引用 DLL 中的 `__FILE__`，启动失败回滚也须遵守此顺序。
 
@@ -70,7 +70,7 @@
 
 ```jsonl
 {"v":1,"id":"s2","cmd":"system.version","params":{}}
-{"v":1,"id":"s2","ok":true,"result":{"protocol":1,"coreVersion":"0.0.2.0","logVersion":"0.0.1.0"}}
+{"v":1,"id":"s2","ok":true,"result":{"protocol":1,"coreVersion":"0.0.3.0","logVersion":"0.0.1.0"}}
 {"v":1,"id":"s3","cmd":"system.status","params":{}}
 {"v":1,"id":"s3","ok":true,"result":{"currentProjectId":null,"openProjectCount":0,"activeRunId":null,"logEnabled":true}}
 ```
@@ -157,11 +157,20 @@
 
 ### 6.1 类型、定义和生命周期
 
-先用 `node.types` 获取已注册类型。示例中的 `image.threshold` 仅为类型键示例，仓库不保证提供该算法。新建未知类型报 `MISSING_FACTORY`；打开文件遇到缺失工厂则保留占位，可查询、改名、移动、删除、保存，但不可绑定、单独初始化、释放或执行。
+工具箱查询均使用空参数，执行期间也可调用。system.settings 返回启动设置，variable.types 返回当前工具箱允许的变量类型。下例仅展示部分类型。
+
+```jsonl
+{"v":1,"id":"v0","cmd":"variable.types","params":{}}
+{"v":1,"id":"v0","ok":true,"result":{"types":[{"type":"Unknown","typeId":0,"category":"Basic"},{"type":"Int32","typeId":5,"category":"Basic"},{"type":"Struct","typeId":101,"category":"Complex"}]}}
+{"v":1,"id":"s4","cmd":"system.settings","params":{}}
+{"v":1,"id":"s4","ok":true,"result":{"runtimeVersion":"0.0.3.0","listenHost":"127.0.0.1","listenPort":7777,"projectDirectory":"projects","logEnabled":true,"logConfig":"vilog.conf"}}
+```
+
+先用 `node.types` 获取工具箱声明且已注册工厂的分组类型。示例中的 `image.threshold` 仅为类型键示例，仓库不保证提供该算法。新建未知类型报 `MISSING_FACTORY`；打开文件遇到缺失工厂则保留占位，可查询、改名、移动、删除、保存，但不可绑定、单独初始化、释放或执行。
 
 ```jsonl
 {"v":1,"id":"n1","cmd":"node.types","params":{}}
-{"v":1,"id":"n1","ok":true,"result":{"typeKeys":["image.threshold"],"inputCount":256,"outputCount":256}}
+{"v":1,"id":"n1","ok":true,"result":{"groups":[{"groupId":"inspect","name":"检测","types":[{"typeKey":"image.threshold","name":"阈值检测","inputs":[{"slot":0,"name":"image","type":"Struct","required":true},{"slot":1,"name":"threshold","type":"Int32","required":true}],"outputs":[{"slot":0,"name":"matched","type":"Bool","required":true}]}]}]}}
 {"v":1,"id":"n2","cmd":"node.create","params":{"projectId":"1","taskId":"inspect","nodeId":"check","typeKey":"image.threshold","name":"阈值检测"}}
 {"v":1,"id":"n2","ok":true,"result":{"state":"pending"}}
 {"v":1,"id":"n3","cmd":"node.list","params":{"projectId":"1","taskId":"inspect"}}
@@ -297,7 +306,7 @@
 - `state` 为 `running`、`stopping` 或终态 `succeeded`、`stopped`、`failed`。所有含运行状态的对象都必须有 `error`，仅 `failed` 取第 2.2 节的错误对象，其余为 `null`。查询成功与执行失败可以同时成立。仅在 `succeeded` 后将 `variable.get` 读取的输出视作本轮完整结果。
 - `run.stop` 只针对指定 ID，受理后返回 `stopping` 或已到达的终态。停止和自然完成在同一把状态锁下裁决：自然完成先提交则保持 `succeeded`；先受理停止则清理完成后记 `stopped`；收集到执行、停止或清理异常则优先记 `failed`。终态不可改写，重复停止幂等，不误停新运行。
 - `run.wait` 的 `timeoutMs` 为 0–60000 的整数，0 表示立即查询；到期未完成返回当前状态和 `timedOut:true`，不会停止运行。终态可重复查询或等待，直到记录被淘汰。
-- 活动期间仅允许 `system.*`、`run.*`、`log.*`、`project.list`、`project.current`、`task.list`、`task.get` 和 `node.types`。其余均报 `BUSY`。允许的只读命令使用安全快照；在任务切换间隙也不允许编辑、保存、关闭或重入执行。
+- 活动期间仅允许 `system.*`、`run.*`、`log.*`、`project.list`、`project.current`、`task.list`、`task.get`、`node.types` 和 `variable.types`。其余均报 `BUSY`。允许的只读命令使用安全快照；在任务切换间隙也不允许编辑、保存、关闭或重入执行。
 
 ### 8.3 线程约束
 
@@ -347,7 +356,7 @@
 
 - V1 `VITcpServiceTests`：启动后连接 7777 并 ping，端口冲突时第二个进程非零退出，第二连接返回 `SERVER_BUSY`，进程结束后端口可再监听。节点 DLL 卸载前的最后一条日志、关闭 VICore 不启动服务、关闭 VILog 仍可启动：未验证。
 - V2 `VITcpProtocolTests`：逐字节拆帧、两帧合发、CRLF、坏 UTF-8、重复键、重复 ID、错误版本、未知指令、断开后丢弃残帧、128 层容器可解析、129 层容器拒绝、请求恰好 1 MiB 与多 1 字节、65536 个编号后再请求返回 `RECONNECT_REQUIRED`。响应恰好 1 MiB、写命令回包超限无副作用：未验证。
-- V3 `VITcpProtocolTests`：55 条指令均能路由且不返回 `UNKNOWN_COMMAND`；覆盖缺 `params`、额外顶层字段、顶层数组和 ping 成功信封。逐对核对本节全部示例、互斥字段和全部类型错误：未验证。
+- V3 `VITcpProtocolTests`：57 条指令均能路由且不返回 `UNKNOWN_COMMAND`；覆盖缺 `params`、额外顶层字段、顶层数组和 ping 成功信封。逐对核对本节全部示例、互斥字段和全部类型错误：未验证。
 - V4 `VITcpServiceTests`：新建两个工程、切换、列表、元数据文本和二进制、路径越界、另存、同文件复开、放弃未保存修改后关闭。过期目标、保存失败、重开核对内容和顺序：未验证。
 - V5 `VITcpServiceTests`：创建两个任务、移动、取消选中、列出已注册 `probe`、创建并改名节点、未知类型返回 `MISSING_FACTORY`。节点移动、单个与批量初始化/释放、占位保存、初始化失败后补绑定重试：未验证。
 - V6 `VITcpServiceTests`：第 7.2 节全部类型可创建，读取成功且结果含对应类型名，拒绝非规范 Int64 和非法 Base64，临时变量返回 `initialValue`。读回值与写入值逐项相等、特殊浮点、非 UTF-8 元素名和别名、数组深度 32/33、枚举重复值、跨作用域同名同 ID：未验证。

@@ -127,3 +127,13 @@ void run() {
 配置每秒检查一次。初始化失败会抛出异常。运行期间遇到无效配置或无法打开新日志文件时，当前配置继续生效，错误输出到标准错误流。
 
 本项目采用 MIT 许可证，全文见 LICENSE。
+
+## JSON 依赖
+
+TCP 请求、回复和工具箱槽位统一使用 [nlohmann/json v3.12.0](https://github.com/nlohmann/json/releases/tag/v3.12.0)。单头文件和 MIT 许可证位于 deps/nlohmann，构建无需联网。CMake 目标为 nlohmann_json::nlohmann_json。读取外部 JSON 时使用 src/VIBase/VIJson.h 中的 vi::json::parse，以拒绝重复键、BOM、原始 NUL 和超过 128 层的嵌套。序列化使用 dump()，客户端按字段名读取对象。
+
+## 本地工具箱
+
+构建 VisualInspection 时会在程序旁生成 `toolbox.viconf`。部署时将它与可执行文件放在同一目录。VICore 0.0.3.0 启动时只读加载该文件，缺失、损坏或版本不匹配会导致启动失败。默认监听 127.0.0.1:7777，工程目录 projects 和日志配置 vilog.conf 相对于工作目录解析。
+
+默认工具箱含 17 种变量类型，未预装算法。宿主调用 VICore::loadToolbox 后，通过 registerNodeType 注册工厂。node.types 现返回 groups 数组，仅包含工具箱已声明且有工厂的节点。客户端可通过 variable.types 和 system.settings 查询类型和设置。详见[存储格式](docs/VIToolboxStorage.md)及[协议示例](docs/features/SW-003-本地工具箱.md)。

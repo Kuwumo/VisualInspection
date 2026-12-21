@@ -8,7 +8,9 @@ configure_file("${spdlog_source}/include/spdlog/fmt/bundled/fmt.license.rst"
 # Recreate this generated directory so removed sources never survive a rebuild.
 set(bundle "${OUTPUT_DIR}/third_party")
 file(REMOVE_RECURSE "${bundle}")
+configure_file("${PROJECT_ROOT}/deps/nlohmann/LICENSE.MIT" "${licenses}/nlohmann-json-LICENSE.txt" COPYONLY)
 if(INCLUDE_SOURCE)
+    file(COPY "${PROJECT_ROOT}/deps/nlohmann" DESTINATION "${bundle}")
     file(MAKE_DIRECTORY "${bundle}/spdlog")
     file(GLOB entries RELATIVE "${spdlog_source}" "${spdlog_source}/*")
     list(REMOVE_ITEM entries ".git" "build")

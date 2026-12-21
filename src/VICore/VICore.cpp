@@ -2,6 +2,7 @@
 // 修改时间：2026-12-18
 
 #include "VICore.h"
+#include "VIToolbox.h"
 #include "VIBase/VIBaseLog.h"
 #include "VIBase/VINode.h"
 #include "VIBase/VIVariant.h"
@@ -253,6 +254,11 @@ struct VICore::Impl {
     }
 
     vi::log::VILogger* logger = nullptr;
+    std::optional<detail::VIToolbox> toolbox;
+    const detail::VIToolbox& requireToolbox() const {
+        if (!toolbox) fail("TOOLBOX_REQUIRED", "尚未加载工具箱");
+        return *toolbox;
+    }
     VIProjectManager manager;
     VITaskRunner runner;
     mutable std::mutex mutex;
@@ -443,8 +449,35 @@ void VICore::registerNodeType(std::string typeKey, VINode* (*create)(), void (*d
     }
 }
 
-std::vector<std::string> VICore::nodeTypes() const {
-    return impl_->manager.nodeTypes();
+void VICore::loadToolbox(const std::filesystem::path& path) {
+    if (impl_->toolbox) fail("TOOLBOX_INVALID", "工具箱已加载");
+    try {
+        impl_->toolbox.emplace(detail::readToolbox(path, version()));
+    } catch (const detail::VersionMismatch& e) {
+        fail("TOOLBOX_VERSION_MISMATCH", e.what());
+    } catch (const std::exception& e) {
+        fail("TOOLBOX_INVALID", path.u8string() + ": " + e.what());
+    }
+}
+
+std::vector<VINodeGroupView> VICore::nodeTypes() const {
+    std::vector<VINodeGroupView> result;
+    for (const auto& group : impl_->requireToolbox().groups) {
+        VINodeGroupView available{group.groupId, group.name, {}};
+        for (const auto& node : group.types) {
+            if (impl_->manager.factories().count(node.typeKey)) available.types.push_back(node);
+        }
+        if (!available.types.empty()) result.push_back(std::move(available));
+    }
+    return result;
+}
+
+std::vector<VIVariableTypeView> VICore::variableTypes() const {
+    return impl_->requireToolbox().variables;
+}
+
+VIToolboxSettings VICore::settings() const {
+    return impl_->requireToolbox().settings;
 }
 
 VISystemStatus VICore::status() const {
@@ -480,7 +513,11 @@ std::uint64_t VICore::createProject(std::string name) {
 std::uint64_t VICore::openProject(const std::filesystem::path& path) {
     impl_->requireEditable();
     try {
-        impl_->manager.openProject(path);
+        VITask::Factories available;
+        for (const auto& entry : impl_->manager.factories()) {
+            if (impl_->toolbox && impl_->toolbox->find(entry.first)) available.insert(entry);
+        }
+        impl_->manager.openProject(path, &available);
     } catch (const std::exception& error) {
         auto mapped = mapException(error);
         if (mapped.code == "INTERNAL_ERROR" || mapped.code == "INVALID_PARAMS") {
@@ -729,10 +766,11 @@ std::vector<VIMissingNode> VICore::missingNodes(std::uint64_t projectId, const s
 
 std::string VICore::createNode(std::uint64_t projectId, const std::string& taskId, std::string nodeId,
                                std::string typeKey, std::string name) {
+    const auto& box = impl_->requireToolbox();
     auto& project = impl_->requireProject(projectId, true);
     const auto& factories = impl_->manager.factories();
     const auto factory = factories.find(typeKey);
-    if (factory == factories.end()) {
+    if (!box.find(typeKey) || factory == factories.end()) {
         fail("MISSING_FACTORY", "缺少节点工厂", {{"typeKey", typeKey}});
     }
     VINodeArgs args;
@@ -840,18 +878,28 @@ void VICore::releaseNode(std::uint64_t projectId, const std::string& taskId, con
 
 void VICore::bindNode(std::uint64_t projectId, const std::string& taskId, const std::string& nodeId,
                       const std::string& direction, std::size_t slot, VIVariableScope scope, std::uint64_t variableId) {
+    const auto& box = impl_->requireToolbox();
     auto& project = impl_->requireProject(projectId, true);
     auto* variable = impl_->variables(project, scope).find(variableId);
     if (!variable) {
         fail("NOT_FOUND", "变量不存在");
     }
     try {
+        const auto view = project.task(taskId).nodeView(nodeId);
+        const auto* definition = box.find(view.typeKey);
+        if (!definition) fail("MISSING_FACTORY", "工具箱未声明该节点");
+        if (direction != "input" && direction != "output") fail("INVALID_PARAMS", "绑定方向无效");
+        const auto& slots = direction == "input" ? definition->inputs : definition->outputs;
+        const auto* type = box.find(variable->type());
+        if (!type || std::none_of(slots.begin(), slots.end(), [&](const auto& item) {
+                return item.slot == slot && item.type == type->type;
+            })) {
+            fail("INVALID_BINDING", "槽位未定义或变量类型不匹配");
+        }
         if (direction == "input") {
             project.task(taskId).bindInput(nodeId, slot, variable);
-        } else if (direction == "output") {
-            project.task(taskId).bindOutput(nodeId, slot, variable);
         } else {
-            fail("INVALID_PARAMS", "绑定方向无效");
+            project.task(taskId).bindOutput(nodeId, slot, variable);
         }
     } catch (const VIFault&) {
         throw;
@@ -911,6 +959,7 @@ std::vector<VIBindingView> VICore::bindings(std::uint64_t projectId, const std::
 
 std::uint64_t VICore::createVariable(std::uint64_t projectId, VIVariableScope scope, std::string name,
                                      VITypeId type, VIValue value, bool temporary) {
+    if (!impl_->requireToolbox().find(type)) fail("INVALID_PARAMS", "工具箱不支持该变量类型");
     auto& project = impl_->requireProject(projectId, true);
     value.type = type;
     try {

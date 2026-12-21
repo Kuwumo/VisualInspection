@@ -3,6 +3,7 @@
 
 #include "VITcpTestSupport.h"
 
+#include "VIBase/VIJson.h"
 #include <iostream>
 #include <string>
 #include <vector>
@@ -15,7 +16,7 @@ const char* commands[] = {
     "project.metadata.list", "project.metadata.get", "project.metadata.set", "project.metadata.remove",
     "task.create", "task.list", "task.get", "task.move", "task.setSelected", "task.remove",
     "task.initialize", "task.release", "task.missingNodes",
-    "node.types", "node.create", "node.list", "node.get", "node.rename", "node.move", "node.remove",
+    "system.settings", "variable.types", "node.types", "node.create", "node.list", "node.get", "node.rename", "node.move", "node.remove",
     "node.initialize", "node.release", "node.bind", "node.unbind", "node.bindings",
     "variable.create", "variable.list", "variable.get", "variable.rename", "variable.setValue",
     "variable.setInitialValue", "variable.remove",
@@ -37,6 +38,19 @@ void frames() {
         }
     }
     check(contains(assembled, "\"pong\":true"), "V2 split chinese-safe ping");
+
+    using vi::json::Json;
+    check(vi::json::parse(assembled).at("result").at("pong") == true, "pong is boolean");
+    for (const auto& invalid : {std::string("\xef\xbb\xbf") + ping, std::string("{}\0{}", 5),
+             std::string(R"({"v":1,"id":"esc","cmd":"system.ping","params":{"x":1,"\u0078":2}})")}) {
+        auto response = vi::json::parse(call(protocol, invalid));
+        check(response.at("error").at("code") == "INVALID_JSON" && response.at("id").is_null(),
+              "strict framing and duplicate keys");
+    }
+    const std::string key = "参数\"\\";
+    Json request = {{"v", 1}, {"id", "quote"}, {"cmd", "system.ping"}, {"params", {{key, true}}}};
+    auto response = vi::json::parse(call(protocol, request.dump()));
+    check(response.at("error").at("details").at("field") == key, "escaped UTF-8 response");
 
     auto both = protocol.feed(
         "{\"v\":1,\"id\":\"a1\",\"cmd\":\"system.ping\",\"params\":{}}\n"
@@ -101,7 +115,7 @@ void catalog() {
     const auto work = makeWork("vi-protocol-catalog");
     vi::core::VICore core;
     vi::protocol::VIProtocol protocol(core, nullptr, work);
-    check(sizeof(commands) / sizeof(commands[0]) == 55, "V3 command count");
+    check(sizeof(commands) / sizeof(commands[0]) == 57, "V3 command count");
     int index = 0;
     for (const char* cmd : commands) {
         const auto reply = call(protocol, std::string("{\"v\":1,\"id\":\"c") + std::to_string(index++) +

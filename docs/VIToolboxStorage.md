@@ -1,6 +1,6 @@
 # .viconf 工具箱存储表设计
 
-**待确认 · SQLite · 格式版本 v1 · [SW-003 本地工具箱](features/SW-003-本地工具箱.md)**
+**SQLite · 格式版本 v1 · [SW-003 本地工具箱](features/SW-003-本地工具箱.md)**
 
 一个工具箱对应一个 `.viconf` 文件，使用四张业务表保存节点分组、节点类型、变量类型和系统设置。文件随 Runtime 安装，放在可执行文件所在目录，默认文件名为 `toolbox.viconf`。运行时只读打开，不改写该文件。
 
@@ -100,7 +100,7 @@
 
 | 键 | 约束 | 默认安装值 |
 | --- | --- | --- |
-| `runtime_version` | 与当前 `VICore::version()` 完全一致的版本字符串 | 实现时写入当时的版本；本文撰写时源码为 `0.0.2.0` |
+| `runtime_version` | 与当前 `VICore::version()` 完全一致的版本字符串 | 实现时写入当时的版本；当前源码为 `0.0.3.0` |
 | `listen_host` | 仅允许 `127.0.0.1` | `127.0.0.1` |
 | `listen_port` | 十进制整数，范围 1 至 65535，无前导零 | `7777` |
 | `project_directory` | 相对工作目录的路径，使用 `/`，不得为绝对路径、盘符或包含 `..`、控制字符 | `projects` |
@@ -124,7 +124,7 @@
 
 ## 3. 新文件建表 SQL
 
-以下脚本用于初始化空库。默认安装值在实际打包时由应用绑定参数传入。每次打开连接后执行 `PRAGMA foreign_keys = ON`。工具箱以只读方式打开，不在运行时执行本脚本。
+以下脚本用于初始化空库。构建时由 CMake 将 VICore 版本写入 SQL 模板，生成器在打包阶段执行该脚本。每次打开连接后执行 `PRAGMA foreign_keys = ON`。工具箱以只读方式打开，不在运行时执行本脚本。
 
 ```sql
 PRAGMA foreign_keys = ON;
@@ -215,7 +215,7 @@ INSERT INTO variable_types (type_id, name, category) VALUES
     (102, 'Enum', 2);
 
 INSERT INTO settings (key, value) VALUES
-    ('runtime_version', '0.0.2.0'),
+    ('runtime_version', '0.0.3.0'),
     ('listen_host', '127.0.0.1'),
     ('listen_port', '7777'),
     ('project_directory', 'projects'),

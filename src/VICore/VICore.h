@@ -39,7 +39,10 @@ public:
 
     void setLogger(vi::log::VILogger* logger) noexcept;
     void registerNodeType(std::string typeKey, VINode* (*create)(), void (*destroy)(VINode*));
-    std::vector<std::string> nodeTypes() const;
+    void loadToolbox(const std::filesystem::path& path);
+    std::vector<VINodeGroupView> nodeTypes() const;
+    std::vector<VIVariableTypeView> variableTypes() const;
+    VIToolboxSettings settings() const;
     VISystemStatus status() const;
     bool logEnabled() const noexcept;
 
