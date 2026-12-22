@@ -21,6 +21,7 @@
 #include <iterator>
 #include <limits>
 #include <mutex>
+#include <unordered_set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -618,6 +619,8 @@ struct VILogger::Impl {
     bool stopping = false;
     Settings current;
     std::string applied;
+    // Interned source paths must outlive every async pool, even after a plugin unloads.
+    std::unordered_set<std::string> sourceFiles;
     std::shared_ptr<spdlog::details::thread_pool> pool;
     std::shared_ptr<spdlog::async_logger> logger;
     std::thread watcher;
@@ -638,8 +641,9 @@ void VILogger::write(Level level, std::string_view message, const char* file, in
         return;
     }
     // 持锁完成入队，避免热更新中途切换队列。spdlog 复制消息内容，
-    // 源文件名沿用调用方指针，日志宏传入的 __FILE__ 在异步处理期间有效。
+    // 源文件名指针可能来自即将卸载的插件，由日志器保存稳定副本。
     const std::lock_guard lock(impl_->mutex);
+    if (file) file = impl_->sourceFiles.emplace(file).first->c_str();
     impl_->logger->log(spdlog::source_loc{file, line, ""},
                        spdlogLevels[index],
                        spdlog::string_view_t{message.empty() ? "" : message.data(), message.size()});

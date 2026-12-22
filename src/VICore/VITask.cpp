@@ -760,7 +760,8 @@ struct VITaskRunner::Impl {
         running = false;
         changed.notify_all();
         if (loop || service) {
-            failure = error;
+            // A concurrent stop callback may have already recorded an exception.
+            if (!failure) failure = error;
         } else if (error) {
             std::rethrow_exception(error);
         }
@@ -843,28 +844,28 @@ void VITaskRunner::startService(const std::function<std::vector<VITask*>()>& sel
     }
 }
 
-void VITaskRunner::requestStop() {
+bool VITaskRunner::requestStop() {
     std::unique_lock lock(impl_->mutex);
     if (!impl_->running) {
-        return;
+        return false;
     }
     impl_->stopRequested = true;
     if (impl_->active) {
         auto* node = std::exchange(impl_->active, nullptr);
         impl_->stoppingThread = std::this_thread::get_id();
         lock.unlock();
+        std::exception_ptr error;
         try {
             node->stop();
         } catch (...) {
-            lock.lock();
-            impl_->stoppingThread = {};
-            impl_->changed.notify_all();
-            throw;
+            error = std::current_exception();
         }
         lock.lock();
+        if (error) impl_->failure = error;
         impl_->stoppingThread = {};
         impl_->changed.notify_all();
     }
+    return true;
 }
 
 bool VITaskRunner::tryCollect(std::exception_ptr& failure) {

@@ -138,7 +138,8 @@ public:
     // 服务路径：单次和循环都在后台线程执行。onlyNode 非空时只执行该节点。
     void startService(const std::function<std::vector<VITask*>()>& select, bool loop,
                       std::string onlyNode = {});
-    void requestStop();
+    // Returns false if execution already ended. Stop errors are collected with the worker.
+    bool requestStop();
     bool tryCollect(std::exception_ptr& failure);
     bool isRunning() const;
     // stop 请求协作停止并等待本轮清理。节点自身调用时仅请求停止。

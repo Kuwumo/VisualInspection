@@ -91,6 +91,9 @@ int main() {
 #endif
         std::signal(SIGINT, requestStop);
         std::signal(SIGTERM, requestStop);
+#ifndef _WIN32
+        std::signal(SIGPIPE, SIG_IGN);
+#endif
 #ifdef _WIN32
         SetConsoleCtrlHandler(onConsoleCtrl, TRUE);
 #endif
@@ -164,6 +167,11 @@ int main() {
 #endif
 
         Socket client = invalidSocket;
+        const auto disconnectClient = [&] {
+            closeSocket(client);
+            client = invalidSocket;
+            protocol.disconnect();
+        };
         while (running) {
             fd_set reads;
             FD_ZERO(&reads);
@@ -202,28 +210,28 @@ int main() {
                 char chunk[4096];
                 const int received = recv(client, chunk, sizeof(chunk), 0);
                 if (received <= 0) {
-                    closeSocket(client);
-                    client = invalidSocket;
-                    protocol.disconnect();
+                    disconnectClient();
 #ifdef VISUALINSPECTION_BUILD_VILOG
                     if (logger) VI_LOG_INFO(*logger, "控制连接已断开");
 #endif
                 } else {
                     for (const auto& reply : protocol.feed(std::string_view(chunk, static_cast<std::size_t>(received)))) {
                         if (!sendAll(client, reply)) {
+                            disconnectClient();
                             break;
                         }
                     }
-                    if (protocol.closeRequested()) {
-                        closeSocket(client);
-                        client = invalidSocket;
-                        protocol.disconnect();
+                    if (client != invalidSocket && protocol.closeRequested()) {
+                        disconnectClient();
                     }
                 }
             }
             if (client != invalidSocket) {
                 for (const auto& reply : protocol.poll()) {
-                    sendAll(client, reply);
+                    if (!sendAll(client, reply)) {
+                        disconnectClient();
+                        break;
+                    }
                 }
             }
         }

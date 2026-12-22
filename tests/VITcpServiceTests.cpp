@@ -392,6 +392,8 @@ void runtime() {
 
     check(contains(call(protocol, R"({"v":1,"id":"empty","cmd":"task.run","params":{"projectId":"1","taskId":"other","mode":"once"}})"), "EMPTY_PLAN"),
           "V8 empty");
+    const auto missingRun = call(protocol, R"({"v":1,"id":"missing","cmd":"node.run","params":{"projectId":"1","taskId":"inspect","nodeId":"deleted","mode":"once"}})");
+    check(contains(missingRun, "NOT_FOUND") && contains(missingRun, "deleted"), "Missing node should identify the deleted node");
     const auto started = call(protocol, R"({"v":1,"id":"r1","cmd":"node.run","params":{"projectId":"1","taskId":"inspect","nodeId":"check","mode":"once"}})");
     check(contains(started, "runId"), "V8 node run");
     const auto waited = waitReply(protocol, R"({"v":1,"id":"r2","cmd":"run.wait","params":{"runId":"1","timeoutMs":3000}})");

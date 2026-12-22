@@ -45,7 +45,7 @@ public:
     VILogger(const VILogger&) = delete;
     VILogger& operator=(const VILogger&) = delete;
 
-    // file must remain valid until the queued message has been written.
+    // file only needs to remain valid for the duration of this call.
     VILOG_EXPORT void write(Level level, std::string_view message, const char* file, int line) const;
 
     VILOG_EXPORT VILogSettings settings() const;

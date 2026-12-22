@@ -423,7 +423,12 @@ struct VICore::Impl {
         for (auto* task : selected) {
             task->setProjectDirectory(manager.path(projectId).parent_path().u8string());
             if (nodeId) {
-                const auto view = task->nodeView(*nodeId);
+                VITask::NodeView view;
+                try {
+                    view = task->nodeView(*nodeId);
+                } catch (const std::out_of_range&) {
+                    fail("NOT_FOUND", "节点不存在", {{"nodeId", *nodeId}, {"taskId", std::string(task->id())}});
+                }
                 if (view.state == VITask::NodeState::Missing) {
                     fail("MISSING_FACTORY", "缺少节点工厂", {{"nodeId", *nodeId}, {"typeKey", view.typeKey}});
                 }
@@ -1243,15 +1248,8 @@ VIRunView VICore::stopRun(std::uint64_t runId) {
     if (!run) {
         fail("NOT_FOUND", "运行记录不存在", {{"runId", std::to_string(runId)}});
     }
-    if (run->state == "running") {
+    if (run->state == "running" && impl_->runner.requestStop()) {
         run->state = "stopping";
-        try {
-            impl_->runner.requestStop();
-        } catch (const std::exception& error) {
-            run->state = "failed";
-            run->error = VIError{"RUN_FAILED", "停止执行失败", {}};
-            (void)error;
-        }
     }
     impl_->refresh();
     return *impl_->findRun(runId);

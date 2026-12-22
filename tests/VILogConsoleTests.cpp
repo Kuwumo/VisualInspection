@@ -138,6 +138,10 @@ int main(int argc, char** argv)
     {
         vi::log::VILogger logger(root / "vilog.conf");
         VI_LOG_INFO(logger, "检测服务开始启动");
+        {
+            std::string source = "plugin/TransientNode.cpp";
+            logger.write(vi::log::Level::info, "plugin trace", source.c_str(), 73);
+        }
         logger.flush();
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
@@ -156,6 +160,7 @@ int main(int argc, char** argv)
         fileText.assign(std::istreambuf_iterator<char>(log), std::istreambuf_iterator<char>());
     }
     check(fileText.find("检测服务开始启动") != std::string::npos, "file log should keep UTF-8 Chinese");
+    check(fileText.find("TransientNode.cpp:73") != std::string::npos, "Keep temporary source name");
 
     std::filesystem::remove_all(root, error);
     return failures == 0 ? 0 : 1;

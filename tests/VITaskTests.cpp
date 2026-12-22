@@ -3,7 +3,9 @@
 
 #include "VICore/VIProjectManager.h"
 
+#include <chrono>
 #include <functional>
+#include <thread>
 #include <future>
 #include <iostream>
 #include <set>
@@ -437,6 +439,43 @@ void stopDuringPreProcess() {
           "Stop during preProcess must clean up and skip later nodes");
 }
 
+void serviceStopFailure() {
+    Events events;
+    Context context{events};
+    std::promise<void> entered, release;
+    auto signal = release.get_future();
+    context.run = [&](VINode&) {
+        entered.set_value();
+        signal.wait_for(std::chrono::seconds(5));
+    };
+    context.stop = [] { throw std::runtime_error("stop failed"); };
+    VITask task;
+    VITaskRunner runner;
+    createProbe(task, args("a", context));
+    task.initialize();
+    const auto select = [&] { return std::vector<VITask*>{&task}; };
+    runner.startService(select, false);
+    entered.get_future().wait();
+    std::exception_ptr failure;
+    const bool accepted = runner.requestStop();
+    const bool premature = runner.tryCollect(failure);
+    release.set_value();
+    check(accepted && !premature, "Stop failure must wait for worker cleanup");
+    bool reported = false;
+    try {
+        runner.wait();
+    } catch (const std::runtime_error& e) {
+        reported = std::string(e.what()) == "stop failed";
+    }
+    check(reported && events.back() == "a.post", "Collect stop failure after postProcess");
+    context.run = {};
+    context.stop = {};
+    runner.startService(select, false);
+    while (runner.isRunning()) std::this_thread::yield();
+    check(!runner.requestStop(), "Do not accept stop after natural completion");
+    check(runner.tryCollect(failure) && !failure, "Next run completes normally");
+}
+
 void destroyRunningTask() {
     Events events;
     Context context{events};
@@ -471,6 +510,7 @@ int main() {
         cooperativeStop(true);
         cooperativeStop(false);
         stopDuringPreProcess();
+        serviceStopFailure();
         destroyRunningTask();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
