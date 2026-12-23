@@ -21,6 +21,7 @@ struct VIStoredBinding {
     unsigned slot;
     bool project;
     std::uint64_t variableId;
+    std::string nodeId; // Nonempty only for a same-task upstream node output.
 };
 
 struct VIProjectNode {
@@ -63,6 +64,12 @@ struct VIProject {
 // 独立的保存快照，不持有运行时对象或绑定指针。
 using VIStoredValue = std::variant<std::monostate, std::int64_t, double, std::string, VIBytes>;
 
+struct VIAutoSlot {
+    std::string nodeId;
+    bool input;
+    unsigned slot;
+};
+
 struct VIStoredVariable {
     std::string taskId; // 空串表示工程变量
     std::uint64_t id;
@@ -70,6 +77,8 @@ struct VIStoredVariable {
     VITypeId type;
     bool temporary;
     VIStoredValue value;
+    VIStoredValue initial;
+    std::optional<VIAutoSlot> owner;
 };
 
 struct VIProjectSnapshot {

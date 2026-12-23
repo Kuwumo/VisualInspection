@@ -230,6 +230,10 @@ VIError mapException(const std::exception& error) {
     if (text.find("Missing node factory") != std::string::npos) {
         return {"MISSING_FACTORY", "缺少节点工厂", {}};
     }
+    if (text == "Unbind downstream inputs before deleting this node")
+        return {"NODE_IN_USE", "请先解除下游节点对该输出的引用", {}};
+    if (text == "The source node must precede its consumer")
+        return {"INVALID_BINDING", "移动后来源节点必须仍在使用它的节点之前", {}};
     if (text.find("Bind a variable") != std::string::npos) {
         return {"INVALID_BINDING", "变量不属于当前工程或本任务", {}};
     }
@@ -378,7 +382,7 @@ struct VICore::Impl {
 
     VIVariableManager& variables(VIProjectRuntime& project, const VIVariableScope& scope) {
         if (scope.project) {
-            if (!scope.taskId.empty()) {
+            if (!scope.taskId.empty() || !scope.nodeId.empty()) {
                 fail("INVALID_PARAMS", "工程变量不能带任务编号");
             }
             return project.variables();
@@ -387,7 +391,8 @@ struct VICore::Impl {
             fail("INVALID_PARAMS", "任务变量需要任务编号");
         }
         try {
-            return project.task(scope.taskId).variables();
+            auto& task = project.task(scope.taskId);
+            return scope.nodeId.empty() ? task.variables() : task.nodeVariables(scope.nodeId);
         } catch (const std::exception& error) {
             throw VIFault(mapException(error));
         }
@@ -663,15 +668,17 @@ std::string VICore::saveProject(std::uint64_t projectId) {
 
 std::string VICore::saveProjectAs(std::uint64_t projectId, const std::filesystem::path& path, bool overwrite) {
     impl_->requireProject(projectId, true);
-    if (!overwrite && std::filesystem::exists(path)) {
-        fail("ALREADY_EXISTS", "目标文件已存在");
-    }
     try {
-        impl_->manager.saveProject(path);
+        impl_->manager.saveProject(path, overwrite);
+    } catch (const std::filesystem::filesystem_error& error) {
+        if (error.code() == std::errc::file_exists) {
+            fail("ALREADY_EXISTS", "目标文件已存在，请选择其他文件名或确认覆盖");
+        }
+        throw VIFault(mapException(error));
     } catch (const std::exception& error) {
         throw VIFault(mapException(error));
     }
-    logAt(impl_->logger, 1, "已另存工程");
+    logAt(impl_->logger, 1, "已保存工程");
     return impl_->manager.currentPath().generic_u8string();
 }
 
@@ -994,7 +1001,8 @@ VIInputView VICore::inputDefault(std::uint64_t projectId, const std::string& tas
         const auto* value = task.effectiveInput(nodeId, slot);
         if (value && value->type() != VITypeId::Unknown) {
             view.effective = fromVariant(*value);
-            if (value->isProjectVariable() || value->isTaskVariable()) view.source = "variable";
+            const bool upstream = value->isNodeVariable() && value->nodeId() != nodeId;
+            if (upstream || value->isProjectVariable() || value->isTaskVariable()) view.source = "variable";
             else view.source = view.instanceDefaultJson.empty() ? "toolbox" : "instance";
         } else view.source = "unset";
         return view;
@@ -1041,6 +1049,8 @@ void VICore::bindNode(std::uint64_t projectId, const std::string& taskId, const 
                       const std::string& direction, std::size_t slot, VIVariableScope scope, std::uint64_t variableId) {
     const auto& software = impl_->requireSoftwareConfig();
     auto& project = impl_->requireProject(projectId, true);
+    if (!scope.nodeId.empty() && (scope.taskId != taskId || direction != "input" || scope.nodeId == nodeId))
+        fail("INVALID_BINDING", "只能引用本任务上游节点的输出");
     auto* variable = impl_->variables(project, scope).find(variableId);
     if (!variable) {
         fail("NOT_FOUND", "变量不存在");
@@ -1105,6 +1115,7 @@ std::vector<VIBindingView> VICore::bindings(std::uint64_t projectId, const std::
             view.slot = item.slot;
             view.scope.project = item.project;
             view.scope.taskId = item.taskId;
+            view.scope.nodeId = item.nodeId;
             view.variableId = item.variableId;
             result.push_back(std::move(view));
         }
@@ -1115,12 +1126,24 @@ std::vector<VIBindingView> VICore::bindings(std::uint64_t projectId, const std::
 }
 
 std::uint64_t VICore::createVariable(std::uint64_t projectId, VIVariableScope scope, std::string name,
-                                     VITypeId type, VIValue value, bool temporary) {
+                                     VITypeId type, VIValue value, bool temporary, std::optional<VIValue> initial) {
+    if (!scope.nodeId.empty()) fail("READ_ONLY", "节点变量由所属节点管理");
     if (!impl_->requireSoftwareConfig().find(type)) fail("INVALID_PARAMS", "软件配置不支持该变量类型");
     auto& project = impl_->requireProject(projectId, true);
     value.type = type;
     try {
-        return impl_->variables(project, scope).create(std::move(name), type, toManagerValue(value), temporary).id();
+        auto& manager = impl_->variables(project, scope);
+        const auto id = manager.create(std::move(name), type, toManagerValue(value), temporary).id();
+        if (initial) {
+            try {
+                initial->type = type;
+                manager.setInitialValue(id, toManagerValue(*initial));
+            } catch (...) {
+                manager.remove(id);
+                throw;
+            }
+        }
+        return id;
     } catch (const VIFault&) {
         throw;
     } catch (const std::exception& error) {
@@ -1128,12 +1151,26 @@ std::uint64_t VICore::createVariable(std::uint64_t projectId, VIVariableScope sc
     }
 }
 
+static VIVariableSummary describeVariable(const VIVariableManager& manager, const VIVariant& item) {
+    VIVariableSummary result{item.id(), item.name(), item.type(), manager.isTemporary(item.id())};
+    if (const auto* owner = manager.owner(item.id())) {
+        result.nodeId = owner->nodeId;
+        result.direction = owner->input ? "input" : "output";
+        result.slot = owner->slot;
+    }
+    return result;
+}
+
 std::vector<VIVariableSummary> VICore::listVariables(std::uint64_t projectId, VIVariableScope scope) const {
     auto& project = const_cast<Impl*>(impl_)->requireProject(projectId, false);
     auto& manager = const_cast<Impl*>(impl_)->variables(project, scope);
     std::vector<VIVariableSummary> result;
     for (const auto* item : manager.list()) {
-        result.push_back({item->id(), item->name(), item->type(), manager.isTemporary(item->id())});
+        if (!scope.nodeId.empty()) {
+            const auto* slot = manager.owner(item->id());
+            if (!slot || slot->input) continue;
+        }
+        result.push_back(describeVariable(manager, *item));
     }
     std::sort(result.begin(), result.end(), [](const auto& left, const auto& right) {
         return left.variableId < right.variableId;
@@ -1154,21 +1191,19 @@ VIVariableView VICore::variable(std::uint64_t projectId, VIVariableScope scope,
     if (!item) {
         fail("NOT_FOUND", "变量不存在");
     }
-    VIVariableView view;
-    view.variableId = item->id();
-    view.name = item->name();
-    view.type = item->type();
-    view.temporary = manager.isTemporary(item->id());
-    view.value = fromVariant(*item);
-    if (view.temporary) {
-        if (const auto* initial = manager.initialValue(item->id())) {
-            view.initialValue = fromStored(item->type(), *initial);
-        }
+    if (!scope.nodeId.empty()) {
+        const auto* slot = manager.owner(item->id());
+        if (!slot || slot->input) fail("NOT_FOUND", "节点输出不存在");
     }
+    VIVariableView view;
+    static_cast<VIVariableSummary&>(view) = describeVariable(manager, *item);
+    view.value = fromVariant(*item);
+    view.initialValue = fromStored(item->type(), *manager.initialValue(item->id()));
     return view;
 }
 
 void VICore::renameVariable(std::uint64_t projectId, VIVariableScope scope, std::uint64_t variableId, std::string name) {
+    if (!scope.nodeId.empty()) fail("READ_ONLY", "节点变量由所属节点管理");
     auto& project = impl_->requireProject(projectId, true);
     try {
         impl_->variables(project, scope).rename(variableId, std::move(name));
@@ -1180,6 +1215,7 @@ void VICore::renameVariable(std::uint64_t projectId, VIVariableScope scope, std:
 }
 
 void VICore::setVariableValue(std::uint64_t projectId, VIVariableScope scope, std::uint64_t variableId, VIValue value) {
+    if (!scope.nodeId.empty()) fail("READ_ONLY", "节点变量由所属节点管理");
     auto& project = impl_->requireProject(projectId, true);
     auto& manager = impl_->variables(project, scope);
     const auto* item = manager.find(variableId);
@@ -1197,11 +1233,9 @@ void VICore::setVariableValue(std::uint64_t projectId, VIVariableScope scope, st
 }
 
 void VICore::setVariableInitialValue(std::uint64_t projectId, VIVariableScope scope, std::uint64_t variableId, VIValue value) {
+    if (!scope.nodeId.empty()) fail("READ_ONLY", "节点变量由所属节点管理");
     auto& project = impl_->requireProject(projectId, true);
     auto& manager = impl_->variables(project, scope);
-    if (!manager.isTemporary(variableId)) {
-        fail("INVALID_PARAMS", "只有临时变量可以设置初值");
-    }
     const auto* item = manager.find(variableId);
     if (!item) {
         fail("NOT_FOUND", "变量不存在");
@@ -1216,7 +1250,20 @@ void VICore::setVariableInitialValue(std::uint64_t projectId, VIVariableScope sc
     }
 }
 
+void VICore::resetVariable(std::uint64_t projectId, VIVariableScope scope, std::uint64_t variableId) {
+    if (!scope.nodeId.empty()) fail("READ_ONLY", "节点变量由所属节点管理");
+    auto& project = impl_->requireProject(projectId, true);
+    auto& manager = impl_->variables(project, scope);
+    if (!manager.find(variableId)) fail("NOT_FOUND", "变量不存在");
+    try {
+        manager.reset(variableId);
+    } catch (const std::exception& error) {
+        throw VIFault(mapException(error));
+    }
+}
+
 void VICore::removeVariable(std::uint64_t projectId, VIVariableScope scope, std::uint64_t variableId) {
+    if (!scope.nodeId.empty()) fail("READ_ONLY", "节点变量由所属节点管理");
     auto& project = impl_->requireProject(projectId, true);
     try {
         impl_->variables(project, scope).remove(variableId);

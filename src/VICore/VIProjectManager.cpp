@@ -126,21 +126,29 @@ void VIProjectManager::saveProject() {
     saveProject(path);
 }
 
-void VIProjectManager::saveProject(const std::filesystem::path& path) {
+void VIProjectManager::saveProject(const std::filesystem::path& path, bool overwrite) {
     auto& entry = currentEntry();
     auto destination = fullPath(path);
     const auto id = findByPath(destination);
     if (id && id != current_) {
         throw std::logic_error("Destination is open in another project");
     }
+    const bool inPlace = id == current_;
+    if (inPlace) {
+        // 保留当前工程路径，避免等价路径改变后续相对输出目录。
+        destination = entry.path;
+    } else if (!overwrite && std::filesystem::exists(destination)) {
+        throw std::filesystem::filesystem_error("Project destination already exists", destination,
+                                                std::make_error_code(std::errc::file_exists));
+    }
     auto snapshot = entry.runtime.snapshot();
     auto& identity = snapshot.project.identity;
     identity.updatedAt = detail::utcNow();
-    if (!entry.path.empty() && id != current_) {
+    if (!entry.path.empty() && !inPlace) {
         identity.uid = detail::newUuid();
         identity.createdAt = identity.updatedAt;
     }
-    detail::writeProject(destination, snapshot, id != current_, entry.runtime.removedKeys_);
+    detail::writeProject(destination, snapshot, !inPlace, entry.runtime.removedKeys_);
     entry.runtime.data_.identity = std::move(identity);
     entry.path = std::move(destination);
     entry.runtime.markSaved(std::move(snapshot.variables));

@@ -135,7 +135,7 @@ class VITextNode final : public VINode {
     T option(unsigned index, T fallback) const {
         auto* input = getInput(index);
         if (!input || input->type() == VITypeId::Unknown) return fallback;
-        auto* typed = dynamic_cast<VIBasicVariant<T>*>(input);
+        auto* typed = dynamic_cast<const VIBasicVariant<T>*>(input);
         if (!typed) throw Failure(1008, "Invalid type at input " + std::to_string(index));
         if constexpr (std::is_same_v<T, std::string>) return std::string(typed->value());
         else return typed->value;

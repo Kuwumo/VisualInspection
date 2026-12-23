@@ -10,7 +10,7 @@
 #endif
 
 namespace vi::plugin {
-inline constexpr unsigned int apiVersion = 1;
+inline constexpr unsigned int apiVersion = 2;
 using GetApiVersion = unsigned int (VI_PLUGIN_CALL*)() noexcept;
 using CreateNode = vi::core::VINode* (VI_PLUGIN_CALL*)() noexcept;
 using DestroyNode = void (VI_PLUGIN_CALL*)(vi::core::VINode*) noexcept;

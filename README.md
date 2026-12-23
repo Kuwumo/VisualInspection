@@ -73,11 +73,13 @@ vi::core::VICore core;
 
 变量改名和赋值保留目标变量的归属。默认槽位、独立副本和数组子元素没有工程或任务归属。绑定时还会核对所属变量表，即使两个工程内的任务 ID 和变量 ID 相同，也不能跨工程绑定。
 
-`VIProjectRuntime::variables()` 管理工程共享变量，`VITask::variables()` 管理任务私有变量。每个作用域内名称非空且唯一，ID 从 1 开始递增。可以用 `find(id)` 或 `find(name)` 查询，找不到时返回 `nullptr`。`list()` 按创建顺序返回只读指针。
+`VIProjectRuntime::variables()` 管理工程共享变量，`VITask::variables()` 管理任务变量，`VITask::nodeVariables(nodeId)` 独立管理节点变量。节点输入私有，同任务下游节点可只读引用上游输出。每个作用域内名称非空且唯一，ID 从 1 开始递增。可以用 `find(id)` 或 `find(name)` 查询，找不到时返回 `nullptr`。`list()` 按创建顺序返回只读指针。
 
-[`.vipro` 工程文件](docs/VIProjectStorage.md) 从 v5 起保存节点配置和输入输出绑定，v6 增加节点输入默认值和旧布局标记。v7 增加工程 UUID、作者、创建和修改时间、备注，允许同名。v8 将任务 UUID 和显示名分开，支持同名任务。v4～v7 工程只读打开，保存时升级至 v8。旧版程序无法读取升级后的文件。缺少工厂时可通过 `VICore::missingNodes()` 查询，节点定义及配置仍可保存。
+[`.vipro` 工程文件](docs/VIProjectStorage.md) 从 v5 起保存节点配置和输入输出绑定，v6 增加节点输入默认值和旧布局标记。v7 增加工程 UUID、作者、创建和修改时间、备注，允许同名。v8 将任务 UUID 和显示名分开，支持同名任务。v9 分别保存初始值和当前值。v10 分离节点作用域。v4～v9 工程只读打开，保存时升级至 v10。旧版程序无法读取升级后的文件。缺少工厂时可通过 `VICore::missingNodes()` 查询，节点定义及配置仍可保存。
 
-普通变量保存当前值。`create()` 第四个参数传 `true` 可创建临时变量：`setValue()` 修改运行值，`setInitialValue()` 修改下次打开工程时使用的初值。保存时工程必须空闲。
+节点插件 API 已升至 v2。自定义 DLL 需使用新头文件重新编译，输入通过 `const VIVariant*` 访问。
+
+[VIPR v10 变量持久化](docs/features/SW-001-工程存储.md) 将普通变量、临时变量及节点自动变量的初始值和当前值分别保存。空闲时保存工程，重开后恢复已保存的当前值。`setValue()` 只修改当前值，`setInitialValue()` 只修改初始值，`variable.reset` 将初始值复制到当前值。
 
 ```cpp
 // 在 VICore 内部使用，project 是当前 VIProjectRuntime，创建任务后用返回的 UUID 访问任务。

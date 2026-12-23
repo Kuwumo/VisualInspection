@@ -269,10 +269,10 @@ void bindings() {
     const auto& a = createProbe(task, args("a", context));
     auto* original = a.getOutput(255);
     const auto& b = createProbe(task, args("b", context));
-    std::set<VIVariant*> seen;
+    std::set<const VIVariant*> seen;
     for (const auto* node : {&a, &b}) {
         for (std::size_t i = 0; i < 256; ++i) {
-            for (auto* variable : {node->getInput(i), node->getOutput(i)}) {
+            for (auto* variable : {node->getInput(i), static_cast<const VIVariant*>(node->getOutput(i))}) {
                 check(variable && variable->type() == VITypeId::Unknown &&
                       !variable->data && !variable->parent && variable->byte_length() == 0,
                       "Expected empty Unknown variable");

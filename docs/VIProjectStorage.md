@@ -1,6 +1,6 @@
 # .vipro 工程存储表设计
 
-**SQLite · 格式版本 v8 · [SW-001 工程存储](features/SW-001-工程存储.md) · [SW-004 节点配置与绑定](features/SW-004-系统工具-文本工具.md)**
+**SQLite · 格式版本 v10 · [SW-001 工程存储](features/SW-001-工程存储.md) · [SW-004 节点配置与绑定](features/SW-004-系统工具-文本工具.md)**
 
 每个文件包含一条工程记录。打开和提交前校验行数、UUID v4 以及 UTC 时间。详见 [SW-001](features/SW-001-工程存储.md)。
 
@@ -12,9 +12,29 @@
 | `project_metadata` | 一项扩展信息 | `key` | 无 |
 | `tasks` | 工程中的一个任务 | `id` 在文件内唯一 | 按 `position` 升序 |
 | `task_nodes` | 任务中的一个节点实例 | `(task_id, id)` | 在各自任务内按 `position` 升序 |
-| `variables` | 一个工程或任务的顶层变量，可标记为临时 | 所属作用域内的 `id` | 各作用域内按数字 ID 升序 |
+| `variables` | 工程、任务或节点的一条变量，可标记为临时 | 所属作用域内的 `id` | 各作用域内按数字 ID 升序 |
 
 工程可以没有任务，任务也可以没有节点。每个节点只属于一个任务。任务和节点重新排序只改变序号，保留 ID。
+
+<a id="vipr-v9"></a>
+
+## VIPR v10 变量表
+
+行为约定见 [SW-001](features/SW-001-工程存储.md)。
+
+| `variables` 字段 | v10 含义 |
+| --- | --- |
+| `initial_value`（新增） | 所有变量的初始值，供显式重置使用 |
+| `value`（沿用） | 所有变量最后一次成功保存的当前值，包括临时变量和节点输出 |
+| `is_temporary`（沿用） | 临时标记，与两值持久化规则无关 |
+| `is_auto`（新增） | 1 表示节点自动创建，0 表示用户创建 |
+| `node_id`、`direction`、`slot`（新增） | 自动变量的所属节点、方向（0 输入、1 输出）和槽位。用户变量三列均为空 |
+
+两值共用 `category`、`type_id` 和下文的编码规则，分别校验类型与范围。仅 Unknown 允许 NULL。自动变量归属节点，以 `task_id + node_id + direction + slot` 唯一定位，沿用变量 ID 供绑定引用。所属槽位和当前引用关系分别记录，切换绑定不改变所有权。节点定义保留默认值配置，变量表保存实际值。
+
+迁移 v9 时按旧 ID 恢复每个自动变量的归属和引用。节点间引用在 `task_nodes.bindings` 中保存为 `{"input":true,"slot":1,"project":false,"nodeId":"detect","id":8}`。来源必须是同任务上游节点的公开输出。非法引用拒绝加载。
+
+迁移 v4～v8 时先沿用原有任务、节点及绑定迁移。普通变量用旧当前值初始化两列，临时变量用旧初始值初始化两列。原有变量保留 ID、作用域和临时标记，默认 `is_auto=0`。缺失的自动变量按槽位规则补齐，无法推断旧工程未保存的输出结果。全部校验通过后，在同一事务内设置 `user_version=10` 并提交。
 
 ## 1. 设计选择
 
@@ -22,7 +42,7 @@
 | --- | --- | --- |
 | 任务是否需要独立显示名？ | `name` 允许重复，`id` 为持久 UUID v4。 | 节点和任务变量始终通过 UUID 关联。 |
 | 如何确定要创建哪种节点？ | 新增必填的 `type_key`，由宿主按稳定类型标识查找节点工厂。 | 同一种节点可创建多次，也可改显示名。需要宿主提供类型与创建、销毁函数的映射。 |
-| 临时变量重开后是否保留？ | 保存定义和配置初值，重开时从初值开始。普通变量恢复上次保存时的值。 | 工程和任务都可定义临时变量，运行中间值不会覆盖初值。 |
+| 临时变量重开后是否保留？ | 普通和临时变量均恢复已保存的当前值。 | 工程和任务都可定义临时变量，运行中间值不会覆盖初值。 |
 | 重新打开后要恢复到什么程度？ | 恢复工程基础信息、任务、节点定义、变量、配置和绑定。 | 先恢复变量，再按作用域和 ID 恢复绑定，最后初始化节点。 |
 
 ## 2. 一级字段与存储规则
@@ -79,6 +99,7 @@
 | 一级字段 | SQLite 存储类型 | 来源与含义 | 约束 | 示例 |
 | --- | --- | --- | --- | --- |
 | `is_project` | INTEGER | `isProjectVariable()`，是否为工程变量 | 0 否，1 是 | `0` |
+| `is_node` | INTEGER | `isNodeVariable()`，是否为节点变量 | 节点变量的 `task_id`、`node_id` 均必填 | `0` |
 | `is_task` | INTEGER | `isTaskVariable()`，是否为任务变量 | 0 否，1 是 | `1` |
 | `task_id` | TEXT，可空 | `taskId()`，所属任务 ID | 工程变量必须为 `NULL`；任务变量必须引用 `tasks.id` | `'83b139ba-8636-4260-93d5-108dcf10a412'` |
 | `id` | TEXT | `id()`，变量的数字 ID | 正整数的规范十进制串，作用域内唯一 | `'1'` |
@@ -86,13 +107,13 @@
 | `category` | INTEGER | `category()`，类型类别 | 1 为基础类型，2 为复杂类型，必须与 `type_id` 匹配 | `1` |
 | `type_id` | INTEGER | `type()`，具体的 [VITypeId](../src/VIBase/VIType.h) 编号 | 仅允许下表列出的类型 | `5`（`Int32`） |
 | `is_temporary` | INTEGER | 临时变量标记 | 0 为普通变量，1 为临时变量，默认 0 | `0` |
-| `value` | 按类型存储，可空 | 普通变量的当前值或临时变量的配置初值 | 仅 `Unknown` 允许 `NULL`；复合值整体存为 `BLOB` | `128` |
+| `value` | 按类型存储，可空 | 所有变量的当前值 | 仅 `Unknown` 允许 `NULL`；复合值整体存为 `BLOB` | `128` |
 
-`is_project` 和 `is_task` 必须恰有一个为 1，不保存无归属对象。`is_temporary` 独立于这两个标记，不改变变量归属。
+`is_project`、`is_task` 和 `is_node` 必须恰有一个为 1，不保存无归属对象。`is_temporary` 独立于归属标记，不改变变量归属。
 
 `value` 是变量的实际数据，不是 `VIVariant::data` 指针。`parent` 指针、管理器内部归属对象和运行时地址不入库。`byte_length()` 是计算结果，不单独存列。
 
-同一作用域内，普通变量和临时变量共用 ID 和名称空间。不同任务之间、工程与任务之间都允许同名或同 ID。SQLite 的唯一约束允许多个 `NULL`，因此唯一索引用 `COALESCE(task_id, '')` 代表归属；任务 ID 禁止为空串，不会与工程作用域冲突。
+同一作用域内，普通变量和临时变量共用 ID 和名称空间。不同任务之间、工程与任务之间都允许同名或同 ID。SQLite 的唯一约束允许多个 `NULL`，因此唯一索引用 `COALESCE(task_id, '')` 和 `COALESCE(node_id, '')` 代表归属；任务 ID 禁止为空串，不会与工程作用域冲突。
 
 [VIVariableManager](../src/VICore/VIVariableManager.h) 使用 `uint64_t` ID，范围超过 SQLite 有符号整数。以无前导零的十进制文本保存，应用校验范围为 `1` 至 `18446744073709551615`。按 `length(id), id` 排序可还原数字顺序。
 
@@ -167,6 +188,7 @@ CREATE TABLE task_nodes (
 CREATE TABLE variables (
     is_project   INTEGER NOT NULL CHECK (is_project IN (0, 1)),
     is_task      INTEGER NOT NULL CHECK (is_task IN (0, 1)),
+    is_node      INTEGER NOT NULL DEFAULT 0 CHECK (is_node IN (0, 1)),
     task_id      TEXT REFERENCES tasks(id) ON DELETE CASCADE,
     id           TEXT NOT NULL CHECK (
                      typeof(id) = 'text' AND instr(id, char(0)) = 0
@@ -178,9 +200,19 @@ CREATE TABLE variables (
     type_id      INTEGER NOT NULL CHECK (typeof(type_id) = 'integer'),
     is_temporary INTEGER NOT NULL DEFAULT 0 CHECK (is_temporary IN (0, 1)),
     value,
-    CHECK (is_project + is_task = 1),
+    initial_value,
+    is_auto INTEGER NOT NULL DEFAULT 0 CHECK(is_auto IN (0,1)),
+    node_id TEXT,
+    direction INTEGER,
+    slot INTEGER,
+    CHECK (is_project + is_task + is_node = 1),
     CHECK ((is_project = 1 AND task_id IS NULL)
-        OR (is_task = 1 AND typeof(task_id) = 'text' AND task_id <> '')),
+        OR (is_project = 0 AND typeof(task_id) = 'text' AND task_id <> '')),
+    CHECK ((is_node = 0 AND is_auto = 0 AND node_id IS NULL AND direction IS NULL AND slot IS NULL)
+        OR (is_node = 1 AND is_auto = 1 AND typeof(node_id) = 'text' AND node_id <> ''
+            AND direction IS NOT NULL AND direction IN (0,1) AND typeof(slot) = 'integer' AND slot BETWEEN 0 AND 255)),
+    FOREIGN KEY (task_id, node_id) REFERENCES task_nodes(task_id, id) ON DELETE CASCADE,
+    UNIQUE (task_id, node_id, direction, slot),
     CHECK ((category = 1 AND type_id BETWEEN 0 AND 13)
         OR (category = 2 AND type_id IN (100, 101, 102))),
     CHECK (
@@ -197,14 +229,13 @@ CREATE TABLE variables (
     )
 );
 
-CREATE UNIQUE INDEX variables_owner_id ON variables (COALESCE(task_id, ''), id);
-CREATE UNIQUE INDEX variables_owner_name ON variables (COALESCE(task_id, ''), name);
+CREATE UNIQUE INDEX variables_owner_id ON variables (COALESCE(task_id, ''), COALESCE(node_id, ''), id);
+CREATE UNIQUE INDEX variables_owner_name ON variables (COALESCE(task_id, ''), COALESCE(node_id, ''), name);
 CREATE INDEX variables_task ON variables (task_id);
-
 INSERT INTO project (project_id,name,created_at,updated_at)
 VALUES ('63d3f86b-00fd-4d00-b39f-07ca7c454bed','瓶盖检测','2026-12-21T08:30:00.000Z','2026-12-21T08:30:00.000Z');
 PRAGMA application_id = 0x56495052;
-PRAGMA user_version = 8;
+PRAGMA user_version = 10;
 COMMIT;
 ```
 
@@ -228,17 +259,17 @@ INSERT INTO task_nodes (task_id, id, position, name, type_key) VALUES
     ('6d33b457-ea44-42a9-a2a8-c77c0a7a355e',   'camera', 1, '调试采集', 'camera.capture');
 
 INSERT INTO variables
-    (is_project, is_task, task_id, id, name, category, type_id, is_temporary, value)
+    (is_project, is_task, task_id, id, name, category, type_id, is_temporary, value, initial_value)
 VALUES
-    (1, 0, NULL,      '1', 'count',     1,   5, 0, 10),
-    (0, 1, '83b139ba-8636-4260-93d5-108dcf10a412', '1', 'threshold', 1,   5, 0, 128),
-    (0, 1, '83b139ba-8636-4260-93d5-108dcf10a412', '2', 'matched',   1,  11, 1, 0),
-    (0, 1, '83b139ba-8636-4260-93d5-108dcf10a412', '3', 'region',    2, 101, 0, X'01000200');
+    (1, 0, NULL,      '1', 'count',     1,   5, 0, 10, 0),
+    (0, 1, '83b139ba-8636-4260-93d5-108dcf10a412', '1', 'threshold', 1,   5, 0, 140, 128),
+    (0, 1, '83b139ba-8636-4260-93d5-108dcf10a412', '2', 'matched',   1,  11, 1, 1, 0),
+    (0, 1, '83b139ba-8636-4260-93d5-108dcf10a412', '3', 'region',    2, 101, 0, X'01000200', X'01000200');
 COMMIT;
 
 SELECT project_id,name,author,created_at,updated_at,remarks FROM project;
 SELECT key, value FROM project_metadata;
-SELECT is_project, is_task, task_id, id, name, category, type_id, is_temporary, value
+SELECT is_project, is_task, task_id, id, name, category, type_id, is_temporary, value, initial_value
 FROM variables ORDER BY task_id, length(id), id;
 
 SELECT t.id AS task_id, t.position AS task_position, t.selected,
@@ -253,14 +284,14 @@ ORDER BY t.position, n.position;
 两个任务都能访问工程变量 `count`（`Int32`，值为 10）。其余三个变量仅属于 `inspect`：
 
 - `threshold` 的 `value` 是整数 `128`，可直接查询，无需解码。
-- `matched` 是临时变量，`value` 保存初值 `0`。即使运行时变为 `true`，重新打开仍为 `false`。
+- `matched` 是临时变量，初始值为 `false`，当前值为 `true`，重开后仍为 `true`。
 - `region` 是结构体，`value` 只保存一份四字节的示例数据 `X'01000200'`，不为内部成员建列。
 
 ## 5. 工程读写
 
-**文件校验。** 检查 `application_id = 0x56495052`（VIPR）和版本 4～8。只读打开 v4 时按空配置和空绑定恢复。v5 继续读取已有配置和绑定。两者都没有实例默认值。旧文本节点已使用 250～255 号输入时保留旧布局。首次保存时在写事务内补齐缺少的列并升级至 v8。需要兼容旧程序时应先另存副本。
+**文件校验。** 检查 `application_id = 0x56495052`（VIPR）和版本 4～10。只读打开 v4 时按空配置和空绑定恢复。v5 继续读取已有配置和绑定。两者都没有实例默认值。旧文本节点已使用 250～255 号输入时保留旧布局。首次保存时在写事务内补齐缺少的列并升级至 v10。需要兼容旧程序时应先另存副本。
 
-**修改标记。** 工程基础信息、变量定义、普通变量的值（含运行写入）或临时变量的配置初值变化时，标记工程已修改。仅临时变量的运行值变化时，不标记。
+**修改标记。** 工程基础信息、变量定义、初始值或当前值发生变化时，标记工程已修改。空闲时对比快照，包括节点直接写入的临时变量。
 
 **保存。** 在任务空闲时校验工程数据，再开启 `BEGIN IMMEDIATE`。原地保存更新工程行，按键更新扩展信息，仅删除明确移除的可选键。另存为时用源工程的完整键值集合（含未识别键）替换目标集合，不保留目标独有的键。
 

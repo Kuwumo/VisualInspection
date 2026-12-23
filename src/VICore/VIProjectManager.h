@@ -27,7 +27,8 @@ public:
     void switchProject(VIProjectId id);
     void closeProject(bool discardUnsavedChanges = false);
     void saveProject();
-    void saveProject(const std::filesystem::path& path);
+    // 仅另存到其他已有文件时需要确认覆盖。当前文件及等价路径按原地保存处理。
+    void saveProject(const std::filesystem::path& path, bool overwrite = false);
 
     std::vector<VIProjectId> projectIds() const;
     VIProjectId currentProjectId() const noexcept { return current_; }

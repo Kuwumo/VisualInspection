@@ -173,7 +173,7 @@ void scopesAndBindings() {
     reject(outside);
     reject(local);
     reject(*original);
-    reject(*originalInput);
+    reject(const_cast<VIVariant&>(*originalInput));
     using Int = VIBasicVariant<std::int32_t>;
     auto& target = dynamic_cast<Int&>(other);
     Int copy(target);

@@ -16,6 +16,7 @@
 #include <charconv>
 #include <memory>
 #include <stdexcept>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -100,7 +101,7 @@ bool validTime(const std::string& value) {
 
 
 constexpr int applicationId = 0x56495052; // VIPR
-constexpr int schemaVersion = 8;
+constexpr int schemaVersion = 10;
 constexpr int busyTimeoutMs = 2000;
 
 constexpr auto projectSchema = R"sql(
@@ -147,9 +148,13 @@ CREATE TABLE task_nodes (
     FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
 );
 
+)sql";
+
+constexpr auto variableSchema = R"sql(
 CREATE TABLE variables (
     is_project   INTEGER NOT NULL CHECK (is_project IN (0, 1)),
     is_task      INTEGER NOT NULL CHECK (is_task IN (0, 1)),
+    is_node      INTEGER NOT NULL DEFAULT 0 CHECK (is_node IN (0, 1)),
     task_id      TEXT REFERENCES tasks(id) ON DELETE CASCADE,
     id           TEXT NOT NULL CHECK (
                      typeof(id) = 'text' AND instr(id, char(0)) = 0
@@ -161,9 +166,19 @@ CREATE TABLE variables (
     type_id      INTEGER NOT NULL CHECK (typeof(type_id) = 'integer'),
     is_temporary INTEGER NOT NULL DEFAULT 0 CHECK (is_temporary IN (0, 1)),
     value,
-    CHECK (is_project + is_task = 1),
+    initial_value,
+    is_auto INTEGER NOT NULL DEFAULT 0 CHECK(is_auto IN (0,1)),
+    node_id TEXT,
+    direction INTEGER,
+    slot INTEGER,
+    CHECK (is_project + is_task + is_node = 1),
     CHECK ((is_project = 1 AND task_id IS NULL)
-        OR (is_task = 1 AND typeof(task_id) = 'text' AND task_id <> '')),
+        OR (is_project = 0 AND typeof(task_id) = 'text' AND task_id <> '')),
+    CHECK ((is_node = 0 AND is_auto = 0 AND node_id IS NULL AND direction IS NULL AND slot IS NULL)
+        OR (is_node = 1 AND is_auto = 1 AND typeof(node_id) = 'text' AND node_id <> ''
+            AND direction IS NOT NULL AND direction IN (0,1) AND typeof(slot) = 'integer' AND slot BETWEEN 0 AND 255)),
+    FOREIGN KEY (task_id, node_id) REFERENCES task_nodes(task_id, id) ON DELETE CASCADE,
+    UNIQUE (task_id, node_id, direction, slot),
     CHECK ((category = 1 AND type_id BETWEEN 0 AND 13)
         OR (category = 2 AND type_id IN (100, 101, 102))),
     CHECK (
@@ -180,8 +195,8 @@ CREATE TABLE variables (
     )
 );
 
-CREATE UNIQUE INDEX variables_owner_id ON variables (COALESCE(task_id, ''), id);
-CREATE UNIQUE INDEX variables_owner_name ON variables (COALESCE(task_id, ''), name);
+CREATE UNIQUE INDEX variables_owner_id ON variables (COALESCE(task_id, ''), COALESCE(node_id, ''), id);
+CREATE UNIQUE INDEX variables_owner_name ON variables (COALESCE(task_id, ''), COALESCE(node_id, ''), name);
 CREATE INDEX variables_task ON variables (task_id);
 )sql";
 
@@ -366,7 +381,10 @@ void ensureSchema(sqlite3* database, bool allowCreate) {
                               "ALTER TABLE task_nodes ADD COLUMN legacy_inputs INTEGER NOT NULL DEFAULT 0 CHECK(legacy_inputs IN (0,1));");
         }
         // 旧行会在本事务的 writeContents 中由已转换的快照整体替换。
-        execute(database, "ALTER TABLE tasks ADD COLUMN name TEXT NOT NULL DEFAULT ''");
+        if (version < 8) execute(database, "ALTER TABLE tasks ADD COLUMN name TEXT NOT NULL DEFAULT ''");
+        // All rows are rewritten from the validated snapshot in the same transaction.
+        execute(database, "DROP TABLE variables");
+        execute(database, variableSchema);
         if (version >= 7) return;
         execute(database, "ALTER TABLE project RENAME TO legacy_project");
         execute(database, projectSchema);
@@ -376,10 +394,11 @@ void ensureSchema(sqlite3* database, bool allowCreate) {
     }
     if (!allowCreate || id != 0 || version != 0 ||
         scalar(database, "SELECT EXISTS(SELECT 1 FROM sqlite_master)") != 0) {
-        throw std::runtime_error("Expected a VIPR v4 through v8 project database");
+        throw std::runtime_error("Expected a VIPR v4 through v10 project database");
     }
     execute(database, projectSchema);
     execute(database, createSchema);
+    execute(database, variableSchema);
     const auto marker = "PRAGMA application_id = " + std::to_string(applicationId);
     execute(database, marker.c_str());
 }
@@ -412,8 +431,7 @@ VITypeCategory categoryFor(std::int64_t type) {
     throw std::runtime_error("Unsupported variable type_id " + std::to_string(type));
 }
 
-bool matchesStorage(const VIStoredVariable& variable) {
-    const auto& value = variable.value;
+bool matchesStorage(const VIStoredVariable& variable, const VIStoredValue& value) {
     const auto* blob = std::get_if<VIBytes>(&value);
     switch (variable.type) {
     case VITypeId::Unknown: return std::holds_alternative<std::monostate>(value);
@@ -442,12 +460,12 @@ void validateSnapshot(const VIProjectSnapshot& snapshot) {
         throw std::invalid_argument("Empty or reserved project metadata key");
     }
 
-    std::unordered_set<std::string_view> taskIds;
+    std::unordered_map<std::string_view, std::unordered_set<std::string_view>> taskIds;
     for (const auto& task : project.tasks) {
-        if (!validUid(task.id) || task.name.empty() || !taskIds.insert(task.id).second) {
+        if (!validUid(task.id) || task.name.empty() || !taskIds.try_emplace(task.id).second) {
             throw std::runtime_error("Empty task name or invalid/duplicate task UUID '" + task.id + "'");
         }
-        std::unordered_set<std::string_view> nodeIds;
+        auto& nodeIds = taskIds.at(task.id);
         for (const auto& node : task.nodes) {
             if (node.id.empty() || !nodeIds.insert(node.id).second || node.typeKey.empty()) {
                 throw std::runtime_error("Task '" + task.id + "', node '" + node.id +
@@ -460,19 +478,31 @@ void validateSnapshot(const VIProjectSnapshot& snapshot) {
         std::unordered_set<std::uint64_t> ids;
         std::unordered_set<std::string_view> names;
     };
-    std::unordered_map<std::string_view, Scope> scopes;
+    using Key = std::pair<std::string_view, std::string_view>;
+    std::map<Key, Scope> scopes;
+    std::map<Key, std::set<std::uint64_t>> outputs;
+    std::set<std::tuple<std::string, std::string, bool, unsigned>> owned;
     for (const auto& variable : snapshot.variables) {
         try {
             if (!variable.taskId.empty() && !taskIds.count(variable.taskId)) {
                 throw std::runtime_error("Owner task does not exist");
             }
-            auto& scope = scopes[variable.taskId];
+            const Key key{variable.taskId, variable.owner ? std::string_view(variable.owner->nodeId) : std::string_view{}};
+            auto& scope = scopes[key];
             if (!variable.id || !scope.ids.insert(variable.id).second ||
                 variable.name.empty() || !scope.names.insert(variable.name).second) {
                 throw std::runtime_error("Invalid or duplicate ID or name");
             }
             categoryFor(static_cast<int>(variable.type));
-            if (!matchesStorage(variable)) {
+            if (variable.owner) {
+                const auto& slot = *variable.owner;
+                if (!slot.input) outputs[key].insert(variable.id);
+                if (!variable.temporary || variable.taskId.empty() ||
+                    !taskIds.at(variable.taskId).count(slot.nodeId) ||
+                    !owned.emplace(variable.taskId, slot.nodeId, slot.input, slot.slot).second)
+                    throw std::runtime_error("Invalid automatic variable owner");
+            }
+            if (!matchesStorage(variable, variable.value) || !matchesStorage(variable, variable.initial)) {
                 throw std::runtime_error("SQLite value does not match type_id");
             }
         } catch (const std::runtime_error& error) {
@@ -481,12 +511,18 @@ void validateSnapshot(const VIProjectSnapshot& snapshot) {
         }
     }
     for (const auto& task : project.tasks) {
+        std::set<std::string_view> preceding;
         for (const auto& node : task.nodes) {
             for (const auto& binding : node.bindings) {
-                const auto owner = scopes.find(binding.project ? std::string_view{} : std::string_view(task.id));
+                const Key key{binding.project ? std::string_view{} : std::string_view(task.id), binding.nodeId};
+                if (!binding.nodeId.empty() && (binding.project || !binding.input ||
+                    !preceding.count(binding.nodeId) || !outputs[key].count(binding.variableId)))
+                    throw std::runtime_error("Invalid upstream output reference: " + task.id + "/" + node.id);
+                const auto owner = scopes.find(key);
                 if (owner == scopes.end() || !owner->second.ids.count(binding.variableId))
                     throw std::runtime_error("Missing bound variable: " + task.id + "/" + node.id);
             }
+            preceding.insert(node.id);
         }
     }
 }
@@ -559,9 +595,13 @@ void readTasks(sqlite3* database, VIProject& project, bool legacy) {
 }
 
 void readVariables(sqlite3* database, VIProjectSnapshot& snapshot) {
-    const auto query = prepare(database,
-        "SELECT is_project, is_task, task_id, id, name, category, type_id, is_temporary, value "
-        "FROM variables ORDER BY task_id, length(id), id");
+    const auto version = scalar(database, "PRAGMA user_version");
+    const bool legacy = version < 9;
+    std::string sql = "SELECT is_project,is_task,task_id,id,name,category,type_id,is_temporary,value,";
+    sql += legacy ? "value,0,NULL,NULL,NULL" : "initial_value,is_auto,node_id,direction,slot";
+    sql += version < 10 ? ",0" : ",is_node";
+    sql += " FROM variables ORDER BY task_id,length(id),id";
+    const auto query = prepare(database, sql.c_str());
     auto* row = query.get();
     while (nextRow(row)) {
         const auto ownerType = sqlite3_column_type(row, 2);
@@ -570,7 +610,9 @@ void readVariables(sqlite3* database, VIProjectSnapshot& snapshot) {
         std::string id;
         try {
             id = readText(row, 3);
-            if (readFlag(row, 0) != nullOwner || readFlag(row, 1) == nullOwner ||
+            const bool node = readFlag(row, 14);
+            if (readFlag(row, 0) != nullOwner || readFlag(row, 1) != (!nullOwner && !node) ||
+                (version >= 10 && node != readFlag(row, 10)) ||
                 (!nullOwner && (ownerType != SQLITE_TEXT || taskId.empty()))) {
                 throw std::runtime_error("Invalid variable ownership");
             }
@@ -578,9 +620,18 @@ void readVariables(sqlite3* database, VIProjectSnapshot& snapshot) {
             if (readInteger(row, 5) != static_cast<int>(categoryFor(type))) {
                 throw std::runtime_error("Invalid category for type_id");
             }
+            std::optional<VIAutoSlot> owner;
+            if (readFlag(row, 10)) {
+                const auto slot = readInteger(row, 13);
+                if (slot < 0 || slot >= 256) throw std::runtime_error("Invalid automatic slot");
+                owner = VIAutoSlot{readText(row, 11), !readFlag(row, 12), static_cast<unsigned>(slot)};
+            } else if (sqlite3_column_type(row, 11) != SQLITE_NULL || sqlite3_column_type(row, 12) != SQLITE_NULL ||
+                       sqlite3_column_type(row, 13) != SQLITE_NULL) {
+                throw std::runtime_error("Unexpected slot metadata");
+            }
             snapshot.variables.push_back({taskId, parseVariableId(id), readText(row, 4),
                                           static_cast<VITypeId>(type), readFlag(row, 7),
-                                          readValue(row, 8)});
+                                          readValue(row, 8), readValue(row, 9), std::move(owner)});
         } catch (const std::runtime_error& error) {
             const auto owner = !nullOwner && taskId.empty() ? "<invalid>" : taskId;
             throw std::runtime_error(variableContext(owner, id) + error.what());
@@ -635,11 +686,16 @@ void readNodes(sqlite3* database, VIProject& project) {
             throw std::runtime_error("Invalid node configuration: " + node.id);
         std::set<std::pair<bool, unsigned>> used;
         for (const auto& item : bindings) {
-            if (!item.is_object() || item.size() != 4 || !item.at("slot").is_number_unsigned() ||
+            const bool fromNode = version >= 10 && item.contains("nodeId");
+            if (!item.is_object() || item.size() != (fromNode ? 5 : 4) || !item.at("slot").is_number_unsigned() ||
                 item.at("slot") > 255 || !item.at("id").is_number_unsigned() || item.at("id") == 0 ||
                 !item.at("input").is_boolean() || !item.at("project").is_boolean())
                 throw std::runtime_error("Invalid binding: " + node.id);
             VIStoredBinding binding{item.at("input"), item.at("slot"), item.at("project"), item.at("id")};
+            if (fromNode) {
+                binding.nodeId = item.at("nodeId").get<std::string>();
+                if (binding.nodeId.empty()) throw std::runtime_error("Empty binding source");
+            }
             if (!used.emplace(binding.input, binding.slot).second)
                 throw std::runtime_error("Duplicate binding: " + node.id);
             node.bindings.push_back(binding);
@@ -694,8 +750,10 @@ void writeContents(sqlite3* database, const VIProjectSnapshot& snapshot) {
         position = 0;
         for (const auto& node : task.nodes) {
             auto bindings = json::Json::array();
-            for (const auto& b : node.bindings)
+            for (const auto& b : node.bindings) {
                 bindings.push_back({{"input", b.input}, {"slot", b.slot}, {"project", b.project}, {"id", b.variableId}});
+                if (!b.nodeId.empty()) bindings.back()["nodeId"] = b.nodeId;
+            }
             auto defaults = json::Json::array();
             for (const auto& [slot, typed] : node.inputDefaults)
                 defaults.push_back({{"slot",slot},{"default",json::parse(typed)}});
@@ -704,15 +762,19 @@ void writeContents(sqlite3* database, const VIProjectSnapshot& snapshot) {
         }
     }
     const auto variables = prepare(database,
-        "INSERT INTO variables(is_project, is_task, task_id, id, name, category, type_id, "
-        "is_temporary, value) VALUES(?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?, ?)");
+        "INSERT INTO variables(is_project, is_task, is_node, task_id, id, name, category, type_id, "
+        "is_temporary,value,initial_value,is_auto,node_id,direction,slot) "
+        "VALUES(?,?,?,NULLIF(?,''),?,?,?,?,?,?,?,?,NULLIF(?,''),NULLIF(?,-1),NULLIF(?,-1))");
     for (const auto& variable : snapshot.variables) {
         const bool project = variable.taskId.empty();
         const auto id = std::to_string(variable.id);
         try {
-            writeRow(variables, project, !project, variable.taskId, id, variable.name,
+            writeRow(variables, project, !project && !variable.owner, variable.owner.has_value(), variable.taskId, id, variable.name,
                      categoryFor(static_cast<int>(variable.type)), variable.type,
-                     variable.temporary, variable.value);
+                     variable.temporary, variable.value, variable.initial, variable.owner.has_value(),
+                     variable.owner ? variable.owner->nodeId : std::string{},
+                     variable.owner ? int(!variable.owner->input) : -1,
+                     variable.owner ? int(variable.owner->slot) : -1);
         } catch (const std::runtime_error& error) {
             throw std::runtime_error(variableContext(variable.taskId, id) + error.what());
         }
@@ -738,6 +800,19 @@ VIProjectSnapshot readProject(const std::filesystem::path& path) {
     readTasks(database.get(), snapshot.project, version < 8);
     readVariables(database.get(), snapshot);
     readNodes(database.get(), snapshot.project);
+    if (version == 9) {
+        // In v9 automatic variables shared their task's ID namespace.
+        std::map<std::pair<std::string, std::uint64_t>, std::string> nodes;
+        for (const auto& v : snapshot.variables)
+            if (v.owner) nodes.emplace(std::make_pair(v.taskId, v.id), v.owner->nodeId);
+        for (auto& task : snapshot.project.tasks)
+            for (auto& node : task.nodes)
+                for (auto& binding : node.bindings) {
+                    if (binding.project) continue;
+                    auto it = nodes.find({task.id, binding.variableId});
+                    if (it != nodes.end()) binding.nodeId = it->second;
+                }
+    }
     if (version < 8) {
         // 节点已按旧键挂到任务上。保留旧键作为显示名，并同步转换独立存放的任务变量。
         std::unordered_map<std::string, std::string> ids;
@@ -776,7 +851,7 @@ void writeProject(const std::filesystem::path& path, const VIProjectSnapshot& sn
         saved.identity.updatedAt != snapshot.project.identity.updatedAt)
         throw std::runtime_error("Invalid saved project record");
     checkForeignKeys(database.get());
-    execute(database.get(), "PRAGMA user_version = 8");
+    execute(database.get(), "PRAGMA user_version = 10");
     execute(database.get(), "COMMIT");
 }
 }

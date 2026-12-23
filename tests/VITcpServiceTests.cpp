@@ -291,16 +291,34 @@ void runtime() {
           "V4 path");
     check(contains(call(protocol, R"({"v":1,"id":"p5","cmd":"project.saveAs","params":{"projectId":"1","path":"cap.vipro"}})"), "cap.vipro"),
           "V4 save");
+    const auto savedProject = core.currentProject().value();
+    core.renameProject(1, "cap-edited");
+    const auto repeat = vi::json::parse(call(protocol, R"({"v":1,"id":"repeat","cmd":"project.saveAs","params":{"projectId":"1","path":"cap.vipro","overwrite":false}})"));
+    check(repeat.at("ok") == true && repeat.at("result").at("projectUid") == savedProject.projectUid &&
+          repeat.at("result").at("dirty") == false && core.currentProject()->createdAt == savedProject.createdAt,
+          "Repeated saveAs to current file preserves identity and clears dirty");
+    check(contains(call(protocol, R"({"v":1,"id":"repeat2","cmd":"project.saveAs","params":{"projectId":"1","path":"cap.vipro"}})"),
+                   "\"ok\":true"), "Repeated saveAs with default overwrite");
     check(contains(call(protocol, R"({"v":1,"id":"p6","cmd":"project.open","params":{"path":"cap.vipro"}})"), "\"projectId\":\"1\""),
           "V4 reopen same");
     check(contains(call(protocol, R"({"v":1,"id":"p6b","cmd":"project.switch","params":{"projectId":"2"}})"), "\"projectId\":\"2\""),
           "V4 switch before close");
+    check(contains(call(protocol, R"({"v":1,"id":"busyPath","cmd":"project.saveAs","params":{"projectId":"2","path":"cap.vipro"}})"),
+                   "FILE_IN_USE"), "Another open file takes precedence over overwrite prompt");
+    check(contains(call(protocol, R"({"v":1,"id":"busyOverwrite","cmd":"project.saveAs","params":{"projectId":"2","path":"cap.vipro","overwrite":true}})"),
+                   "FILE_IN_USE"), "Explicit overwrite cannot replace another open project");
+    std::filesystem::copy_file(work / "projects/cap.vipro", work / "projects/copy.vipro");
+    check(contains(call(protocol, R"({"v":1,"id":"existingPath","cmd":"project.saveAs","params":{"projectId":"2","path":"copy.vipro"}})"),
+                   "ALREADY_EXISTS"), "New project still needs confirmation for existing target");
+    check(!core.currentProject()->path && core.currentProject()->dirty.value(), "Rejected save must preserve unsaved state");
     check(contains(call(protocol, R"({"v":1,"id":"p7","cmd":"project.close","params":{"projectId":"2","discardUnsavedChanges":true}})"),
                    "\"ok\":true"),
           "V4 close unsaved");
-    std::filesystem::copy_file(work / "projects/cap.vipro", work / "projects/copy.vipro");
     check(contains(call(protocol, R"({"v":1,"id":"copy","cmd":"project.open","params":{"path":"copy.vipro"}})"),
                    "\"uidConflict\":true"), "External copy conflict");
+    check(core.currentProject()->name == "cap-edited", "Repeated saveAs persisted the edit");
+    check(contains(call(protocol, R"({"v":1,"id":"sameUid","cmd":"project.saveAs","params":{"projectId":"3","path":"cap.vipro"}})"),
+                   "FILE_IN_USE"), "Matching project UIDs do not allow overwriting a different open file");
     const auto listing = call(protocol, R"({"v":1,"id":"copies","cmd":"project.list","params":{}})");
     check(contains(listing, "\"path\":\"cap.vipro\"") && contains(listing, "\"path\":\"copy.vipro\""),
           "Same-name files have distinct paths");
@@ -367,9 +385,8 @@ void runtime() {
     check(contains(call(protocol, R"({"v":1,"id":"badb64","cmd":"variable.create","params":{"projectId":"1","scope":"project","name":"badb","type":"Struct","value":{"base64":"***"}}})"),
                    "INVALID_PARAMS"),
           "V6 bad base64");
-    check(contains(call(protocol, R"({"v":1,"id":"tmp","cmd":"variable.create","params":{"projectId":"1","scope":"task","taskId":")" + inspectId + R"(","name":"threshold","type":"Int32","temporary":true,"value":128}})"),
-                   "variableId"),
-          "V6 temporary");
+    const auto createdThreshold = call(protocol, R"({"v":1,"id":"tmp","cmd":"variable.create","params":{"projectId":"1","scope":"task","taskId":")" + inspectId + R"(","name":"threshold","type":"Int32","temporary":true,"value":128}})");
+    const auto thresholdId = vi::json::parse(createdThreshold).at("result").at("variableId").get<std::string>();
     check(contains(call(protocol, R"({"v":1,"id":"tmpget","cmd":"variable.get","params":{"projectId":"1","scope":"task","taskId":")" + inspectId + R"(","name":"threshold"}})"),
                    "\"initialValue\":128"),
           "V6 initial");
@@ -377,7 +394,7 @@ void runtime() {
     check(contains(call(protocol, R"({"v":1,"id":"out","cmd":"variable.create","params":{"projectId":"1","scope":"project","name":"matched","type":"Bool","value":false}})"),
                    "variableId"),
           "V7 output var");
-    check(contains(call(protocol, R"({"v":1,"id":"b1","cmd":"node.bind","params":{"projectId":"1","taskId":")" + inspectId + R"(","nodeId":"check","direction":"input","slot":0,"variable":{"scope":"task","taskId":")" + inspectId + R"(","variableId":"1"}}})"),
+    check(contains(call(protocol, R"({"v":1,"id":"b1","cmd":"node.bind","params":{"projectId":"1","taskId":")" + inspectId + R"(","nodeId":"check","direction":"input","slot":0,"variable":{"scope":"task","taskId":")" + inspectId + R"(","variableId":")" + thresholdId + R"("}}})"),
                    "\"ok\":true"),
           "V7 bind in");
     check(contains(call(protocol, R"({"v":1,"id":"b2","cmd":"node.bind","params":{"projectId":"1","taskId":")" + inspectId + R"(","nodeId":"check","direction":"output","slot":0,"variable":{"scope":"project","variableId":"18"}}})"),
@@ -392,9 +409,9 @@ void runtime() {
         }
         auto bindings = core.bindings(1, inspectId, "check");
         check(bindings.size() == 2 && bindings.front().direction == "input" &&
-              bindings.front().variableId == 1, "failed rebind retained input");
+              bindings.front().variableId == std::stoull(thresholdId), "failed rebind retained input");
     }
-    check(contains(call(protocol, R"({"v":1,"id":"b3","cmd":"node.bind","params":{"projectId":"1","taskId":")" + inspectId + R"(","nodeId":"check","direction":"input","slot":256,"variable":{"scope":"task","taskId":")" + inspectId + R"(","variableId":"1"}}})"),
+    check(contains(call(protocol, R"({"v":1,"id":"b3","cmd":"node.bind","params":{"projectId":"1","taskId":")" + inspectId + R"(","nodeId":"check","direction":"input","slot":256,"variable":{"scope":"task","taskId":")" + inspectId + R"(","variableId":")" + thresholdId + R"("}}})"),
                    "INVALID_PARAMS"),
           "V7 slot 256");
     check(contains(call(protocol, R"({"v":1,"id":"b4","cmd":"node.unbind","params":{"projectId":"1","taskId":")" + inspectId + R"(","nodeId":"check","direction":"output","slot":0}})"),
@@ -445,13 +462,24 @@ void runtime() {
     check(contains(call(protocol, R"({"v":1,"id":"v11bind","cmd":"node.bind","params":{"projectId":"1","taskId":")" + inspectId + R"(","nodeId":"check","direction":"output","slot":0,"variable":{"scope":"project","variableId":"18"}}})"),
                    "\"ok\":true"),
           "V11 rebind");
-    check(contains(call(protocol, R"({"v":1,"id":"v11set","cmd":"variable.setValue","params":{"projectId":"1","scope":"task","taskId":")" + inspectId + R"(","variableId":"1","value":128}})"),
+    check(contains(call(protocol, R"({"v":1,"id":"v11set","cmd":"variable.setValue","params":{"projectId":"1","scope":"task","taskId":")" + inspectId + R"(","variableId":")" + thresholdId + R"(","value":128}})"),
                    "\"ok\":true"),
           "V11 threshold");
     const auto inspect = call(protocol, R"({"v":1,"id":"v11run","cmd":"node.run","params":{"projectId":"1","taskId":")" + inspectId + R"(","nodeId":"check","mode":"once"}})");
     check(contains(inspect, "runId"), "V11 run");
     const auto inspectWait = waitReply(protocol, R"({"v":1,"id":"v11wait","cmd":"run.wait","params":{"runId":"3","timeoutMs":3000}})");
     check(contains(inspectWait, "succeeded") || contains(inspectWait, "failed"), "V11 wait");
+    auto createPair = call(protocol, R"({"v":1,"id":"pair","cmd":"variable.create","params":{"projectId":"1","scope":"project","name":"pair","type":"Int32","value":140,"initialValue":128}})");
+    const auto pairId = vi::json::parse(createPair).at("result").at("variableId").get<std::string>();
+    int sequence = 0;
+    auto getPair = [&] {
+        return vi::json::parse(call(protocol, R"({"v":1,"id":"get)" + std::to_string(++sequence) + R"(","cmd":"variable.get","params":{"projectId":"1","scope":"project","name":"pair"}})")).at("result");
+    };
+    check(getPair()["value"] == 140 && getPair()["initialValue"] == 128, "Independent values");
+    check(contains(call(protocol, R"({"v":1,"id":"set","cmd":"variable.setInitialValue","params":{"projectId":"1","scope":"project","variableId":")" + pairId + R"(","value":132}})"), "\"ok\":true"), "Set ordinary initial");
+    check(getPair()["value"] == 140 && getPair()["initialValue"] == 132, "Initial edit preserves current");
+    check(contains(call(protocol, R"({"v":1,"id":"reset","cmd":"variable.reset","params":{"projectId":"1","scope":"project","variableId":")" + pairId + R"("}})"), "\"ok\":true"), "Reset ordinary");
+    check(getPair()["value"] == 132, "Reset copies initial");
     check(contains(call(protocol, R"({"v":1,"id":"save2","cmd":"project.save","params":{"projectId":"1"}})"), "cap.vipro"), "V11 save");
     }
     std::error_code ignored;

@@ -8,6 +8,8 @@
 
 #include <functional>
 #include <map>
+#include <set>
+#include <tuple>
 #include <variant>
 
 namespace vi::core {
@@ -35,9 +37,11 @@ public:
     VIVariant& create(std::string name, VITypeId type, Value initial = {}, bool temporary = false);
     // 构造无归属的值（如反序列化的数组元素），不在管理器内分配 ID。
     static std::unique_ptr<VIVariant> makeValue(Id id, std::string name, VITypeId type, Value initial);
-    bool isTemporary(Id id) const noexcept { return initialValues_.count(id) != 0; }
+    bool isTemporary(Id id) const noexcept { return temporary_.count(id) != 0; }
     const VIStoredValue* initialValue(Id id) const noexcept;
-    // 普通赋值只改变运行值；配置初值仅供临时变量下次打开时使用。
+    void reset(Id id);
+    VIVariant& ensureSlot(const VIAutoSlot& slot, VITypeId type, const VIVariant* seed, bool replace);
+    const VIAutoSlot* owner(Id id) const noexcept;
     void setInitialValue(Id id, Value initial);
     // 查询未找到时返回 nullptr。修改名称和值不改变变量对象地址。
     VIVariant* find(Id id) noexcept;
@@ -49,6 +53,8 @@ public:
 
     void rename(Id id, std::string name);
     void setValue(Id id, Value value);
+    // Only the execution thread publishes explicitly bound results into the node's output.
+    static void publishOutput(VIVariant& output, const VIVariant& source);
     void remove(Id id);
 
 private:
@@ -56,11 +62,12 @@ private:
     friend class VITask;
     // 所属对象负责检查运行状态。删除时还要解除节点对该变量的引用。
     VIVariableManager(VIVariant::Scope scope, std::string taskId,
-                      std::function<void(const VIVariant*)> beforeChange)
-        : origin_{scope, std::move(taskId)}, beforeChange_(std::move(beforeChange)) {}
+                      std::function<void(const VIVariant*)> beforeChange, std::string nodeId = {})
+        : origin_{scope, std::move(taskId), std::move(nodeId)}, beforeChange_(std::move(beforeChange)) {}
     bool owns(const VIVariant* variable) const noexcept;
     void beforeChange(const VIVariant* removing = nullptr) const;
     void checkName(std::string_view name) const;
+    void eraseSlot(Id id);
     void restore(const VIStoredVariable& record);
     void appendSnapshot(std::vector<VIStoredVariable>& output) const;
 
@@ -68,6 +75,11 @@ private:
     std::function<void(const VIVariant*)> beforeChange_;
     std::map<Id, std::unique_ptr<VIVariant>> variables_;
     std::map<Id, VIStoredValue> initialValues_;
+    std::map<std::string, Id, std::less<>> names_;
+    using SlotKey = std::tuple<std::string, bool, unsigned>;
+    std::map<SlotKey, Id> slots_;
+    std::set<Id> temporary_;
+    std::map<Id, VIAutoSlot> owners_;
     Id nextId_ = 1;
 };
 }

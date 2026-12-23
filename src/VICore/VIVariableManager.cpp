@@ -113,13 +113,15 @@ VIVariant& VIVariableManager::create(std::string name, VITypeId type, Value init
     auto variable = makeValue(nextId_, std::move(name), type, std::move(initial));
     variable->origin_ = &origin_;
     auto it = variables_.emplace(nextId_, std::move(variable)).first;
-    if (temporary) {
-        try {
-            initialValues_.emplace(nextId_, detail::encodeValue(*it->second));
-        } catch (...) {
-            variables_.erase(it);
-            throw;
-        }
+    try {
+        initialValues_.emplace(nextId_, detail::encodeValue(*it->second));
+        names_.emplace(it->second->name(), nextId_);
+        if (temporary) temporary_.insert(nextId_);
+    } catch (...) {
+        names_.erase(it->second->name());
+        initialValues_.erase(nextId_);
+        variables_.erase(it);
+        throw;
     }
     ++nextId_;
     return *it->second;
@@ -137,6 +139,54 @@ void VIVariableManager::setInitialValue(Id id, Value initial) {
     stored = detail::encodeValue(*makeValue(id, {}, type, std::move(initial)));
 }
 
+VIVariant& VIVariableManager::ensureSlot(const VIAutoSlot& slot, VITypeId type,
+                                          const VIVariant* seed, bool replace) {
+    if (origin_.scope != VIVariant::Scope::Node || origin_.nodeId != slot.nodeId)
+        throw std::invalid_argument("Slot must belong to its node");
+    const SlotKey key{slot.nodeId, slot.input, slot.slot};
+    if (auto it = slots_.find(key); it != slots_.end()) {
+        const auto id = it->second;
+        auto& variable = *variables_.at(id);
+        if (variable.type() != type) throw std::invalid_argument("Automatic slot type mismatch");
+        if (replace && seed) {
+            auto encoded = detail::encodeValue(*seed);
+            setValue(id, detail::decodeValue(type, encoded));
+            initialValues_.at(id) = std::move(encoded);
+        }
+        return variable;
+    }
+    auto name = slot.nodeId + (slot.input ? ".input." : ".output.") + std::to_string(slot.slot);
+    while (find(name)) name += "_";
+    auto& value = create(name, type, seed ? detail::decodeValue(type, detail::encodeValue(*seed)) : Value{}, true);
+    try {
+        owners_.emplace(value.id(), slot);
+        slots_.emplace(key, value.id());
+    } catch (...) {
+        owners_.erase(value.id());
+        remove(value.id());
+        throw;
+    }
+    return value;
+}
+
+void VIVariableManager::eraseSlot(Id id) {
+    beforeChange();
+    if (const auto* slot = owner(id)) {
+        slots_.erase({slot->nodeId, slot->input, slot->slot});
+        owners_.erase(id);
+        remove(id);
+    }
+}
+
+void VIVariableManager::reset(Id id) {
+    setValue(id, detail::decodeValue(variables_.at(id)->type(), initialValues_.at(id)));
+}
+
+const VIAutoSlot* VIVariableManager::owner(Id id) const noexcept {
+    const auto it = owners_.find(id);
+    return it == owners_.end() ? nullptr : &it->second;
+}
+
 void VIVariableManager::restore(const VIStoredVariable& record) {
     // 存储层已经校验作用域内名称、ID 唯一；保留删除变量留下的 ID 缺口。
     auto variable = makeValue(record.id, record.name, record.type,
@@ -145,8 +195,14 @@ void VIVariableManager::restore(const VIStoredVariable& record) {
     if (!record.id || !variables_.emplace(record.id, std::move(variable)).second) {
         throw std::invalid_argument("Invalid or duplicate variable ID");
     }
-    if (record.temporary) {
-        initialValues_.emplace(record.id, record.value);
+    detail::decodeValue(record.type, record.initial);
+    initialValues_.emplace(record.id, record.initial);
+    if (record.temporary) temporary_.insert(record.id);
+    names_.emplace(record.name, record.id);
+    if (record.owner) {
+        const auto& slot = *record.owner;
+        owners_.emplace(record.id, slot);
+        slots_.emplace(SlotKey{slot.nodeId, slot.input, slot.slot}, record.id);
     }
     if (nextId_ && record.id >= nextId_) {
         nextId_ = record.id + 1; // UINT64_MAX 的下一个值为 0，表示不能新增。
@@ -155,10 +211,10 @@ void VIVariableManager::restore(const VIStoredVariable& record) {
 
 void VIVariableManager::appendSnapshot(std::vector<VIStoredVariable>& output) const {
     for (const auto& [id, variable] : variables_) {
-        const auto initial = initialValues_.find(id);
-        const bool temporary = initial != initialValues_.end();
-        output.push_back({origin_.taskId, id, variable->name(), variable->type(), temporary,
-                          temporary ? initial->second : detail::encodeValue(*variable)});
+        const auto* slot = owner(id);
+        output.push_back({origin_.taskId, id, variable->name(), variable->type(), isTemporary(id),
+                          detail::encodeValue(*variable), initialValues_.at(id),
+                          slot ? std::optional<VIAutoSlot>(*slot) : std::nullopt});
     }
 }
 
@@ -172,12 +228,8 @@ VIVariant* VIVariableManager::find(Id id) noexcept {
 }
 
 const VIVariant* VIVariableManager::find(std::string_view name) const noexcept {
-    for (const auto& pair : variables_) {
-        if (pair.second->name() == name) {
-            return pair.second.get();
-        }
-    }
-    return nullptr;
+    const auto it = names_.find(name);
+    return it == names_.end() ? nullptr : find(it->second);
 }
 
 VIVariant* VIVariableManager::find(std::string_view name) noexcept {
@@ -198,6 +250,8 @@ void VIVariableManager::rename(Id id, std::string name) {
     auto& variable = *variables_.at(id);
     if (name != variable.name()) {
         checkName(name);
+        names_.emplace(name, id);
+        names_.erase(variable.name());
         variable.name_ = std::move(name);
     }
 }
@@ -210,9 +264,21 @@ void VIVariableManager::setValue(Id id, Value input) {
     });
 }
 
+void VIVariableManager::publishOutput(VIVariant& output, const VIVariant& source) {
+    if (!output.isNodeVariable() || output.type() != source.type())
+        throw std::invalid_argument("Invalid output type");
+    auto value = detail::decodeValue(source.type(), detail::encodeValue(source));
+    buildValue(output.type(), value, [&](auto&& replacement) {
+        static_cast<std::decay_t<decltype(replacement)>&>(output) = std::move(replacement);
+    });
+}
+
 void VIVariableManager::remove(Id id) {
     auto& variable = *variables_.at(id);
+    if (owner(id)) throw std::invalid_argument("Remove the owning node instead");
     beforeChange(&variable);
+    names_.erase(variable.name());
+    temporary_.erase(id);
     initialValues_.erase(id);
     variables_.erase(id);
 }

@@ -134,6 +134,7 @@ struct VIMissingNode {
 struct VIVariableScope {
     bool project = true;
     std::string taskId;
+    std::string nodeId; // Empty for project/task variables.
 };
 
 struct VIVariableSummary {
@@ -141,6 +142,8 @@ struct VIVariableSummary {
     std::string name;
     VITypeId type = VITypeId::Unknown;
     bool temporary = false;
+    std::string nodeId, direction;
+    unsigned slot = 0;
 };
 
 struct VIVariableView : VIVariableSummary {

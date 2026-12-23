@@ -21,9 +21,9 @@ public:
     virtual ~VINode();
 
     // 参数对象和变量由调用方创建并管理生命周期，输出变量也由调用方负责持久化。
-    // 返回指向外部变量的指针。可通过指针修改变量，未绑定的槽位返回 nullptr。
+    // 返回指向外部变量的指针。输入只读，输出可写，未绑定的槽位返回 nullptr。
     // 下标超出对应数组范围时抛出 std::out_of_range。
-    VIVariant* getInput(std::size_t index) const;
+    const VIVariant* getInput(std::size_t index) const;
     VIVariant* getOutput(std::size_t index) const;
 
     // 调用方可在节点空闲时整组绑定槽位，nullptr 表示未绑定。
@@ -56,11 +56,11 @@ public:
     virtual void release() = 0;
 
 protected:
-    const std::array<VIVariant*, inputCount>& getInputs() const noexcept;
+    const std::array<const VIVariant*, inputCount>& getInputs() const noexcept;
     const std::array<VIVariant*, outputCount>& getOutputs() const noexcept;
 
 private:
-    std::array<VIVariant*, inputCount> inputs_{};
+    std::array<const VIVariant*, inputCount> inputs_{};
     std::array<VIVariant*, outputCount> outputs_{};
     VINodeArgs* nodeArg_ = nullptr;
 };

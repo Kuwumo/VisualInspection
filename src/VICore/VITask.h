@@ -71,7 +71,7 @@ public:
         std::size_t slot = 0;
         std::uint64_t variableId = 0;
         bool project = false;
-        std::string taskId;
+        std::string taskId, nodeId;
     };
     std::vector<NodeView> nodeViews() const;
     NodeView nodeView(std::string_view id) const;
@@ -91,7 +91,10 @@ public:
     VIVariableManager& variables() noexcept { return variables_; }
     const VIVariableManager& variables() const noexcept { return variables_; }
 
-    // 只允许绑定所属工程或本任务持有的顶层变量。nullptr 解除绑定并恢复默认变量。
+    VIVariableManager& nodeVariables(std::string_view nodeId);
+    const VIVariableManager& nodeVariables(std::string_view nodeId) const;
+
+    // 输入还可引用同任务上游节点的输出。nullptr 解除绑定并恢复默认变量。
     void bindInput(std::string_view id, std::size_t index, VIVariant* variable);
     void bindOutput(std::string_view id, std::size_t index, VIVariant* variable);
 
@@ -104,14 +107,16 @@ private:
     friend class VIProjectRuntime;
     // 变量恢复后调用一次。record 每次按 ID 重新查找，dirty 与所属工程同寿命。
     void attachNodes(std::function<VIProjectTask&()> record, bool& dirty, const Factories& factories);
+    VIVariableManager& addNodeVariables(const std::string& nodeId);
     void requireIdle() const;
-    void validateBinding(const VIVariant* variable) const;
+    void validateBinding(std::string_view target, bool input, const VIVariant* variable) const;
     void updateBinding(std::string_view id, bool input, std::size_t slot, VIVariant* variable);
     void unbind(const VIVariant& variable) noexcept;
     struct Impl;
     VIVariableManager* projectVariables_ = nullptr;
     // 先销毁节点，再销毁其引用的变量。
     VIVariableManager variables_;
+    std::map<std::string, std::unique_ptr<VIVariableManager>, std::less<>> nodeVariables_;
     std::unique_ptr<Impl> impl_;
 };
 

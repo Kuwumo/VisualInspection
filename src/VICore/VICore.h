@@ -97,13 +97,15 @@ public:
     std::vector<VIBindingView> bindings(std::uint64_t projectId, const std::string& taskId, const std::string& nodeId) const;
 
     std::uint64_t createVariable(std::uint64_t projectId, VIVariableScope scope, std::string name,
-                                 VITypeId type, VIValue value, bool temporary);
+                                 VITypeId type, VIValue value, bool temporary,
+                                 std::optional<VIValue> initial = std::nullopt);
     std::vector<VIVariableSummary> listVariables(std::uint64_t projectId, VIVariableScope scope) const;
     VIVariableView variable(std::uint64_t projectId, VIVariableScope scope,
                             std::optional<std::uint64_t> variableId, const std::optional<std::string>& name) const;
     void renameVariable(std::uint64_t projectId, VIVariableScope scope, std::uint64_t variableId, std::string name);
     void setVariableValue(std::uint64_t projectId, VIVariableScope scope, std::uint64_t variableId, VIValue value);
     void setVariableInitialValue(std::uint64_t projectId, VIVariableScope scope, std::uint64_t variableId, VIValue value);
+    void resetVariable(std::uint64_t projectId, VIVariableScope scope, std::uint64_t variableId);
     void removeVariable(std::uint64_t projectId, VIVariableScope scope, std::uint64_t variableId);
 
     std::uint64_t runProject(std::uint64_t projectId, bool loop);

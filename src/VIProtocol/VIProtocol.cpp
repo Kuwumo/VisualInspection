@@ -1016,16 +1016,8 @@ struct VIProtocol::Impl {
             const auto* variable = lookup(params, "variable");
             if (!variable) throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "缺少变量", {}});
             requireObject(*variable);
-            vi::core::VIVariableScope scope;
-            const auto scopeName = requireString(*variable, "scope");
-            scope.project = scopeName == "project";
-            if (!scope.project && scopeName != "task") throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "作用域无效", {}});
-            if (scope.project) {
-                rejectUnknown(*variable, {"scope", "variableId"});
-            } else {
-                rejectUnknown(*variable, {"scope", "taskId", "variableId"});
-                scope.taskId = requireString(*variable, "taskId");
-            }
+            rejectUnknown(*variable, {"scope", "taskId", "nodeId", "variableId"});
+            auto scope = scopeOf(*variable);
             const auto slot = parseIndex(params, "slot");
             if (slot < 0 || slot > 255) {
                 throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "输出槽位必须在 0 到 255 之间", {{"field", "params.slot"}}});
@@ -1050,9 +1042,10 @@ struct VIProtocol::Impl {
             Json bindings = Json::array();
             for (const auto& binding : core.bindings(projectId(params), requireString(params, "taskId"),
                                                        requireString(params, "nodeId"))) {
-                Json variable = {{"scope", binding.scope.project ? "project" : "task"},
+                Json variable = {{"scope", binding.scope.project ? "project" : binding.scope.nodeId.empty() ? "task" : "node"},
                                  {"variableId", std::to_string(binding.variableId)}};
                 if (!binding.scope.project) variable["taskId"] = binding.scope.taskId;
+                if (!binding.scope.nodeId.empty()) variable["nodeId"] = binding.scope.nodeId;
                 bindings.push_back(Json{{"direction", binding.direction}, {"slot", binding.slot},
                                         {"variable", std::move(variable)}});
             }
@@ -1067,33 +1060,58 @@ struct VIProtocol::Impl {
         vi::core::VIVariableScope scope;
         const auto name = requireString(params, "scope");
         scope.project = name == "project";
-        if (!scope.project && name != "task") throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "作用域无效", {}});
+        if (!scope.project && name != "task" && name != "node") throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "作用域无效", {}});
         if (scope.project && params.contains("taskId")) throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "工程变量不能带任务编号", {}});
         if (!scope.project) scope.taskId = requireString(params, "taskId");
+        if (name == "node") {
+            scope.nodeId = requireString(params, "nodeId");
+            if (scope.nodeId.empty()) throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "缺少节点编号", {}});
+        } else if (params.contains("nodeId")) {
+            throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "只有节点作用域可指定节点编号", {}});
+        }
         return scope;
     }
 
+    static Json describeVariable(const vi::core::VIVariableSummary& item) {
+        Json result{{"variableId", std::to_string(item.variableId)}, {"name", item.name},
+                    {"type", typeName(item.type)}, {"temporary", item.temporary}, {"isAuto", !item.nodeId.empty()}};
+        if (!item.nodeId.empty()) {
+            result["nodeId"] = item.nodeId;
+            result["direction"] = item.direction;
+            result["slot"] = item.slot;
+        }
+        return result;
+    }
+
     std::optional<Json> variableCommand(const std::string& cmd, const Json& params) {
+        if (cmd != "variable.get" && cmd != "variable.list" && params.contains("nodeId") &&
+            !scopeOf(params).nodeId.empty())
+            throw vi::core::VIFault(vi::core::VIError{"READ_ONLY", "节点输出只读，输入请通过节点参数配置", {}});
         if (cmd == "variable.create") {
-            rejectUnknown(params, {"projectId", "scope", "taskId", "name", "type", "temporary", "value"});
+            rejectUnknown(params, {"projectId", "scope", "taskId", "nodeId", "name", "type", "temporary", "value", "initialValue"});
             const auto type = parseType(requireString(params, "type"));
             const auto* value = lookup(params, "value");
-            if (!value) throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "缺少变量值", {}});
+            const auto* initial = lookup(params, "initialValue");
+            if (!value) value = initial;
+            auto current = value ? parseValue(type, *value, 0) : vi::core::VIValue{};
+            if (!value && type == vi::core::VITypeId::Enum) current.enumeration = {{"0"}, {0}, 0};
+            std::optional<vi::core::VIValue> separate;
+            if (initial && initial != value) separate = parseValue(type, *initial, 0);
             const auto id = core.createVariable(projectId(params), scopeOf(params), requireString(params, "name"),
-                                                type, parseValue(type, *value, 0), optionalBool(params, "temporary", false));
+                                                type, std::move(current), optionalBool(params, "temporary", false),
+                                                std::move(separate));
             return Json{{"variableId", std::to_string(id)}};
         }
         if (cmd == "variable.list") {
-            rejectUnknown(params, {"projectId", "scope", "taskId"});
+            rejectUnknown(params, {"projectId", "scope", "taskId", "nodeId"});
             Json variables = Json::array();
             for (const auto& variable : core.listVariables(projectId(params), scopeOf(params))) {
-                variables.push_back(Json{{"variableId", std::to_string(variable.variableId)}, {"name", variable.name},
-                                         {"type", typeName(variable.type)}, {"temporary", variable.temporary}});
+                variables.push_back(describeVariable(variable));
             }
             return Json{{"variables", std::move(variables)}};
         }
         if (cmd == "variable.get") {
-            rejectUnknown(params, {"projectId", "scope", "taskId", "variableId", "name"});
+            rejectUnknown(params, {"projectId", "scope", "taskId", "nodeId", "variableId", "name"});
             std::optional<std::uint64_t> id;
             std::optional<std::string> name;
             if (params.contains("variableId") && params.contains("name")) {
@@ -1102,19 +1120,19 @@ struct VIProtocol::Impl {
             if (params.contains("variableId")) id = parseId(requireString(params, "variableId"));
             else name = requireString(params, "name");
             const auto view = core.variable(projectId(params), scopeOf(params), id, name);
-            Json result = {{"variableId", std::to_string(view.variableId)}, {"name", view.name},
-                           {"type", typeName(view.type)}, {"temporary", view.temporary}, {"value", encodeValue(view.value)}};
+            auto result = describeVariable(view);
+            result["value"] = encodeValue(view.value);
             if (view.initialValue) result["initialValue"] = encodeValue(*view.initialValue);
             return result;
         }
         if (cmd == "variable.rename") {
-            rejectUnknown(params, {"projectId", "scope", "taskId", "variableId", "name"});
+            rejectUnknown(params, {"projectId", "scope", "taskId", "nodeId", "variableId", "name"});
             core.renameVariable(projectId(params), scopeOf(params), parseId(requireString(params, "variableId")),
                                 requireString(params, "name"));
             return Json::object();
         }
         if (cmd == "variable.setValue" || cmd == "variable.setInitialValue") {
-            rejectUnknown(params, {"projectId", "scope", "taskId", "variableId", "value"});
+            rejectUnknown(params, {"projectId", "scope", "taskId", "nodeId", "variableId", "value"});
             const auto scope = scopeOf(params);
             const auto id = parseId(requireString(params, "variableId"));
             const auto current = core.variable(projectId(params), scope, id, std::nullopt);
@@ -1125,8 +1143,13 @@ struct VIProtocol::Impl {
             else core.setVariableInitialValue(projectId(params), scope, id, std::move(parsed));
             return Json::object();
         }
+        if (cmd == "variable.reset") {
+            rejectUnknown(params, {"projectId", "scope", "taskId", "nodeId", "variableId"});
+            core.resetVariable(projectId(params), scopeOf(params), parseId(requireString(params, "variableId")));
+            return Json::object();
+        }
         if (cmd == "variable.remove") {
-            rejectUnknown(params, {"projectId", "scope", "taskId", "variableId"});
+            rejectUnknown(params, {"projectId", "scope", "taskId", "nodeId", "variableId"});
             core.removeVariable(projectId(params), scopeOf(params), parseId(requireString(params, "variableId")));
             return Json::object();
         }

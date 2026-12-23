@@ -57,6 +57,34 @@ void sql(const fs::path& path, const char* command) {
     check(sqlite3_exec(db.get(), command, verify, nullptr, nullptr) == SQLITE_OK, command);
 }
 
+void migrateV8Values() {
+    TestFile file;
+    VIProjectManager manager;
+    manager.createProject("v8");
+    auto& vars = manager.requireProject().variables();
+    vars.create("ordinary", VITypeId::Int32, std::int32_t{128});
+    vars.create("temporary", VITypeId::Int32, std::int32_t{10}, true);
+    manager.saveProject(file.path);
+    manager.closeProject();
+    sql(file.path, "CREATE TABLE legacy_vars AS SELECT is_project,is_task,task_id,id,name,category,type_id,is_temporary,value FROM variables WHERE is_node=0; DROP TABLE variables; ALTER TABLE legacy_vars RENAME TO variables; PRAGMA user_version=8;");
+    manager.openProject(file.path);
+    check(!manager.hasUnsavedChanges(), "Opening v8 must not dirty the project");
+    sql(file.path, "SELECT user_version=8 FROM pragma_user_version;");
+    auto& edited = manager.requireProject().variables();
+    edited.setValue(1, std::int32_t{140});
+    edited.setValue(2, std::int32_t{20});
+    manager.saveProject();
+    manager.closeProject();
+    sql(file.path, "SELECT user_version=10 FROM pragma_user_version;"
+                   "SELECT count(*)=1 FROM variables WHERE id='1' AND value=140 AND initial_value=128;"
+                   "SELECT count(*)=1 FROM variables WHERE id='2' AND value=20 AND initial_value=10;");
+    manager.openProject(file.path);
+    auto& restored = manager.requireProject().variables();
+    check(static_cast<VIBasicVariant<std::int32_t>&>(*restored.find(2)).value == 20, "Temporary current");
+    restored.reset(2);
+    check(static_cast<VIBasicVariant<std::int32_t>&>(*restored.find(2)).value == 10, "Temporary reset");
+}
+
 void multipleFiles() {
     TestFile a, b;
     vi::core::VIProjectManager manager;
@@ -113,7 +141,7 @@ void identityAndMigration() {
     sql(a.path, "INSERT INTO project_metadata VALUES('name','legacy'),('author','张三'),"
                 "('remarks','one'||char(10)||'two'),('description',X'00FF');"
                 "DROP TABLE project; ALTER TABLE project_metadata RENAME TO project;"
-                "ALTER TABLE tasks DROP COLUMN name; PRAGMA user_version=6; CREATE TRIGGER stop BEFORE INSERT ON tasks "
+                "CREATE TABLE legacy_vars AS SELECT is_project,is_task,task_id,id,name,category,type_id,is_temporary,value FROM variables WHERE is_node=0; DROP TABLE variables; ALTER TABLE legacy_vars RENAME TO variables; ALTER TABLE tasks DROP COLUMN name; PRAGMA user_version=6; CREATE TRIGGER stop BEFORE INSERT ON tasks "
                 "BEGIN SELECT RAISE(ABORT,'rollback'); END;");
     manager.openProject(a.path);
     const auto candidate = manager.currentProject()->identity;
@@ -128,7 +156,7 @@ void identityAndMigration() {
     manager.closeProject();
     manager.openProject(a.path);
     check(manager.currentProject()->identity.uid == candidate.uid, "Stable migrated identity");
-    sql(a.path, "SELECT user_version=8 FROM pragma_user_version;"
+    sql(a.path, "SELECT user_version=10 FROM pragma_user_version;"
                 "SELECT author='张三' AND remarks='one'||char(10)||'two' AND created_at IS NULL "
                 "AND updated_at IS NOT NULL AND password_hash IS NULL AND permissions IS NULL FROM project;"
                 "SELECT count(*)=1 FROM project_metadata WHERE key='description' AND value=X'00FF';");
@@ -159,7 +187,7 @@ void metadata() {
     reject([&] { project.removeMetadata("name"); });
     manager.saveProject(source.path);
     sql(source.path,
-        "SELECT user_version=8 FROM pragma_user_version;"
+        "SELECT user_version=10 FROM pragma_user_version;"
         "SELECT application_id=0x56495052 FROM pragma_application_id;"
         "SELECT count(*)=4 FROM sqlite_master WHERE type='table' AND "
         "name IN ('project','tasks','task_nodes','variables');"
@@ -177,7 +205,8 @@ void metadata() {
     check(manager.hasUnsavedChanges(), "Metadata delete must mark dirty");
     manager.saveProject();
     sql(source.path, "SELECT author IS NULL FROM project;");
-    manager.saveProject(target.path);
+    reject([&] { manager.saveProject(target.path); });
+    manager.saveProject(target.path, true);
     sql(target.path,
         "SELECT count(*)=0 FROM project_metadata WHERE key='target-only';"
         "SELECT count(*)=1 FROM project_metadata WHERE key='unknown' AND value=X'00FF';");
@@ -193,7 +222,7 @@ void migrateTaskIds() {
     manager.saveProject(file.path);
     const auto uid = manager.currentProject()->identity.uid;
     manager.closeProject();
-    sql(file.path, "PRAGMA foreign_keys=OFF; ALTER TABLE tasks DROP COLUMN name;"
+    sql(file.path, "PRAGMA foreign_keys=OFF; CREATE TABLE legacy_vars AS SELECT is_project,is_task,task_id,id,name,category,type_id,is_temporary,value FROM variables WHERE is_node=0; DROP TABLE variables; ALTER TABLE legacy_vars RENAME TO variables; ALTER TABLE tasks DROP COLUMN name;"
                    "UPDATE tasks SET id='inspect'; UPDATE variables SET task_id='inspect';"
                    "INSERT INTO task_nodes(task_id,id,position,type_key) VALUES('inspect','n',1,'probe');"
                    "PRAGMA user_version=7;");
@@ -209,7 +238,7 @@ void migrateTaskIds() {
     check(manager.currentProject()->tasks.at(0).id == task.id && manager.currentProject()->identity.uid == uid,
           "Stable IDs after migration");
     manager.closeProject();
-    sql(file.path, "SELECT user_version=8 FROM pragma_user_version;"
+    sql(file.path, "SELECT user_version=10 FROM pragma_user_version;"
                    "PRAGMA foreign_keys=OFF; UPDATE tasks SET id='inspect';"
                    "UPDATE variables SET task_id='inspect'; UPDATE task_nodes SET task_id='inspect';");
     reject([&] { manager.openProject(file.path); });
@@ -272,13 +301,13 @@ void variables() {
     manager.saveProject(file.path);
     local.setValue(1, false);
     static_cast<VIArrayVariant&>(*shared.find("array")).takeAt(0);
-    check(!manager.hasUnsavedChanges(), "Temporary writes must not mark dirty");
+    check(manager.hasUnsavedChanges(), "Temporary writes must mark dirty");
     manager.saveProject();
     sql(file.path,
         "SELECT count(*)=1 FROM variables WHERE is_project=1 AND is_task=0 AND task_id IS NULL "
         "AND id='1' AND typeof(value)='text' AND value='18446744073709551615';"
         "SELECT count(*)=1 FROM variables WHERE is_project=0 AND is_task=1 AND task_id IS NOT NULL "
-        "AND is_temporary=1 AND id='1' AND value=1;"
+        "AND is_temporary=1 AND id='1' AND value=0 AND initial_value=1;"
         "SELECT count(*)=1 FROM variables WHERE name='real' AND typeof(value)='real';"
         "SELECT count(*)=1 FROM variables WHERE name='unknown' AND value IS NULL;");
     reject([&] { sql(file.path, "UPDATE variables SET is_project=1 WHERE task_id IS NOT NULL;"); });
@@ -290,9 +319,11 @@ void variables() {
     check(!manager.hasUnsavedChanges() && !vars.find(2) && vars.find("text")->id() == 3 &&
           static_cast<VIStringVariant&>(*vars.find(3)).value() == std::string_view("a\0b", 3) &&
           static_cast<VIEnumVariant&>(*vars.find("enum")).selectedIndex() == 1 &&
-          static_cast<VIArrayVariant&>(*vars.find("array")).at(0).id() == 9 &&
-          taskVars.isTemporary(1) && static_cast<VIBasicVariant<bool>&>(*taskVars.find(1)).value,
+          static_cast<VIArrayVariant&>(*vars.find("array")).size() == 0 &&
+          taskVars.isTemporary(1) && !static_cast<VIBasicVariant<bool>&>(*taskVars.find(1)).value,
           "Restore variable data, temporary defaults and IDs");
+    vars.reset(vars.find("array")->id());
+    check(static_cast<VIArrayVariant&>(*vars.find("array")).at(0).id() == 9, "Independent initial array");
     taskVars.setInitialValue(1, false);
     check(manager.hasUnsavedChanges(), "Editing temporary default must mark dirty");
     check(vars.create("next", VITypeId::Int32).id() == 9, "Resume after largest ID");
@@ -325,13 +356,13 @@ void invalidFilesAndRollback() {
     check(manager.currentPath().empty() && manager.hasUnsavedChanges(), "Failed first save");
     sql(source.path, "SELECT count(*)=0 FROM sqlite_master; SELECT user_version=0 FROM pragma_user_version;");
     project.setMetadata("author", std::string("Ada"));
-    manager.saveProject(source.path);
+    manager.saveProject(source.path, true);
     check(manager.currentPath() == source.path && !manager.hasUnsavedChanges(), "Retry first save");
     project.rename("Changed");
     const auto current = manager.currentProjectId();
     sql(other.path, "PRAGMA application_id=0x56495052; PRAGMA user_version=3;");
     reject([&] { manager.openProject(other.path); });
-    reject([&] { manager.saveProject(other.path); });
+    reject([&] { manager.saveProject(other.path, true); });
     sql(other.path, "SELECT user_version=3 FROM pragma_user_version;");
     check(manager.currentPath() == source.path && manager.hasUnsavedChanges(), "Save As failure");
     sql(source.path, "CREATE TRIGGER fail BEFORE INSERT ON variables BEGIN "
@@ -414,6 +445,7 @@ int main() {
         variables();
         invalidFilesAndRollback();
         runtimeWrites();
+        migrateV8Values();
         multipleFiles();
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

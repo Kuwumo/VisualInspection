@@ -2,7 +2,7 @@
 
 状态：已确认（2026-12-18，按用户指示实现本协议，并采用独立协议模块与日志注入）。工程文件沿用 [SW-001](SW-001-工程存储.md) 和 [VIPR v4](../VIProjectStorage.md)。
 
-共 62 条指令，包括系统 4 条、工程及元数据 13 条、任务 9 条、节点配置及绑定 17 条、变量 8 条、执行控制 7 条、日志 4 条。首次联调按第 10 节的顺序发送。
+共 63 条指令，包括系统 4 条、工程及元数据 13 条、任务 9 条、节点配置及绑定 17 条、变量 9 条、执行控制 7 条、日志 4 条。首次联调按第 10 节的顺序发送。
 
 ## 1. 目标与边界
 
@@ -15,7 +15,7 @@
 - [main.cpp](../../src/main.cpp) 负责创建日志、监听 `127.0.0.1:7777`、收发字节和退出清理。`main` 不解析 JSON，也不执行工程、任务或节点的运行时操作。读到数据后交给协议类，再把协议类返回的回复写回连接。写回后查询 `closeRequested()`，为真则关闭该连接。
 - 协议层独立为 `src/VIProtocol/`，构建为动态库并导出解析类。解析类负责分帧、JSON 校验、指令路由和回复编码，自己不监听端口。JSON 只出现在该模块。
 - [VICore.h](../../src/VICore/VICore.h) 扩展为持有运行时状态的公开类，覆盖工程、任务、节点、变量、绑定和执行。协议类只链接公开 `VICore`，不链接 `VICoreInternal`，不持有节点或变量的裸指针。公开方法返回值副本或结构化错误。
-- 协议类只调用公开 `VICore`。`VICore` 内部再适配 [VIProjectManager](../../src/VICore/VIProjectManager.h)、[VIProjectRuntime](../../src/VICore/VIProjectRuntime.h)、[VITask / VITaskRunner](../../src/VICore/VITask.h) 和 [VIVariableManager](../../src/VICore/VIVariableManager.h)。这些内部类不导出。`VICore` 提供只读快照（节点状态、绑定、临时初值）、按类型键创建节点、单节点初始化/释放/执行和异步运行记录。
+- 协议类只调用公开 `VICore`。`VICore` 内部再适配 [VIProjectManager](../../src/VICore/VIProjectManager.h)、[VIProjectRuntime](../../src/VICore/VIProjectRuntime.h)、[VITask / VITaskRunner](../../src/VICore/VITask.h) 和 [VIVariableManager](../../src/VICore/VIVariableManager.h)。这些内部类不导出。`VICore` 提供只读快照（节点状态、绑定、变量初始值和当前值）、按类型键创建节点、单节点初始化/释放/执行和异步运行记录。
 - `system.*` 由协议类汇总；`log.*` 由协议类调用 [VILog](../../src/VILog/VILogger.h)。`main` 创建全进程唯一的日志实例，注入 VIBase、VICore 和协议类。Runtime 按 `info`、`debug`、`err` 等现有级别记录操作。日志支持写消息、监视配置文件，以及生效配置查询、更新和主动重载。日志不属于某个工程。
 - 不传 DLL 路径、函数地址、内存地址或上下文；不开放任意文件读写、删除工程文件或修改历史日志。当前 [VINodeArgs](../../src/VIBase/VINodeArgs.h) 没有通用算法参数模型，首版不定义任意 `params` 写入节点的接口。任务有独立显示名，任务 ID、节点 ID 和类型键不支持原地修改。
 
@@ -111,7 +111,16 @@ projectUid 为持久 UUID，projectId 为当前会话句柄。工程允许同名
 {"v":1,"id":"p9","ok":true,"result":{"currentProjectId":"2"}}
 ```
 
-首次保存用 `saveAs`；无路径时 `save` 报 `PATH_REQUIRED`。`overwrite` 可省略，默认 `false`，目标存在报 `ALREADY_EXISTS`。即使为 `true` 也不覆盖其他已打开工程或不兼容文件。保存失败不切换路径、不清除修改标记。`discardUnsavedChanges` 可省略，默认 `false`，有修改时拒绝关闭；设为 `true` 明确放弃。关闭后激活剩余最大 ID 的工程，无剩余则为 `null`。关闭不删除文件。
+保存按钮按 `project.current` 返回的工程路径选择命令。无路径时选择文件并调用 `project.saveAs`，已有路径时调用 `project.save`。无路径直接调用 `project.save` 返回 `PATH_REQUIRED`。
+
+| `project.saveAs` 的目标 | 处理方式 |
+| --- | --- |
+| 当前文件或指向它的等价路径 | 按普通保存处理，保留原路径、持久 ID 和创建时间。省略 `overwrite` 或传 `false` 均可重复保存 |
+| 新路径 | 直接保存。已保存工程另存为新文件时生成新持久 ID |
+| 其他工程正在使用的文件 | 返回 `FILE_IN_USE`，即使传 `overwrite:true` 也拒绝 |
+| 其他已存在但未打开的文件 | 默认返回 `ALREADY_EXISTS`。界面应提示更换文件名或确认覆盖，仅在确认后传 `overwrite:true` 重试。仍拒绝不兼容文件 |
+
+保存失败不切换路径、不清除修改标记。关闭时 `discardUnsavedChanges` 默认 `false`，有修改时拒绝关闭。设为 `true` 明确放弃。关闭后激活剩余最大 ID 的工程，无剩余则为 `null`。关闭不删除文件。
 
 ### 4.3 工程基础信息
 
@@ -199,7 +208,7 @@ projectUid 为持久 UUID，projectId 为当前会话句柄。工程允许同名
 
 新文本节点直接绑定数据槽位后即可执行。若 node.get 或 node.list 返回 legacyInputs=true，应按旧布局显示 250～255 号数据槽位，并提示 warning。
 
-`direction` 为 `input` 或 `output`。`variable` 必须是第 7 节定义的作用域加 `variableId`。只允许当前工程或本任务的顶层变量，跨任务引用报 `INVALID_BINDING`，失败保留原绑定。`node.bind` 可覆盖原槽位，`node.unbind` 恢复默认 `Unknown`。`node.bindings` 仅列出已绑定槽位。删除变量自动解除所有相应绑定。VIPR v5 保存并恢复绑定。多类型槽位返回 `acceptedTypes` 数组，单类型仍返回 `type`。
+`direction` 为 `input` 或 `output`。`variable` 必须是第 7 节定义的作用域加 `variableId`。允许当前工程、本任务的顶层变量，输入还可引用同任务上游节点输出，跨任务引用报 `INVALID_BINDING`，失败保留原绑定。`node.bind` 可覆盖原槽位，`node.unbind` 恢复节点自身的变量或默认 `Unknown`。`node.bindings` 仅列出已绑定槽位。删除变量自动解除所有相应绑定。VIPR v5 保存并恢复绑定。多类型槽位返回 `acceptedTypes` 数组，单类型仍返回 `type`。
 
 空闲时可调用 `node.config.set`，参数为 `projectId`、`taskId`、`nodeId` 和 JSON 对象 `config`，整体替换节点配置。失败保留上一次配置。`node.config.get` 使用前三个参数，返回 `result.config`。示例见 [SW-004](SW-004-系统工具-文本工具.md)。
 
@@ -218,7 +227,20 @@ projectUid 为持久 UUID，projectId 为当前会话句柄。工程允许同名
 
 ### 7.1 指令
 
-所有 `variable.*` 共用两种作用域：`"scope":"project"` 必须省略 `taskId`；`"scope":"task"` 必须带 `taskId`。作用域内名称唯一，列表按数字 ID 升序。`get` 用 `variableId` 或 `name` 二选一；修改和删除只用 ID。`create` 的 `temporary` 可省略，默认 `false`；`value` 必填并按 `type` 解码。已创建变量不改变类型或归属。
+### 节点输出引用（VIPR v10）
+
+`scope` 为 `node` 时同时提供 `taskId` 和来源 `nodeId`。`variable.list`、`variable.get` 仅返回公开输出。私有输入不在列表中，按 ID 读取返回 `NOT_FOUND`。写操作返回 `READ_ONLY`。界面可按节点执行顺序列出上游节点，按输入槽位类型过滤输出。绑定对象中的 `nodeId` 指来源，外层 `nodeId` 指使用者。
+
+```jsonl
+{"v":1,"id":"out1","cmd":"variable.list","params":{"projectId":"1","scope":"node","taskId":"83b139ba-8636-4260-93d5-108dcf10a412","nodeId":"detect"}}
+{"v":1,"id":"out2","cmd":"node.bind","params":{"projectId":"1","taskId":"83b139ba-8636-4260-93d5-108dcf10a412","nodeId":"text","direction":"input","slot":1,"variable":{"scope":"node","taskId":"83b139ba-8636-4260-93d5-108dcf10a412","nodeId":"detect","variableId":"8"}}}
+```
+
+示例假设上游输出 ID 为 `8`。请使用实际查询结果。跨任务、自引用、引用私有输入、逆序引用和破坏依赖顺序的移动返回 `INVALID_BINDING`。删除仍被引用的节点返回 `NODE_IN_USE`。解除引用后可删除。
+
+### 工程与任务变量
+
+`"scope":"project"` 必须省略 `taskId`；`"scope":"task"` 必须带 `taskId`。作用域内名称唯一，列表按数字 ID 升序。`get` 用 `variableId` 或 `name` 二选一；修改和删除只用 ID。`create` 的 `temporary` 可省略，默认 `false`；`value` 和 `initialValue` 均可省略，默认使用类型默认值。请使用创建返回的变量 ID，节点自动变量不占用任务作用域 ID。已创建变量不改变类型或归属。
 
 ```jsonl
 {"v":1,"id":"v1","cmd":"variable.create","params":{"projectId":"1","scope":"project","name":"matched","type":"Bool","temporary":false,"value":false}}
@@ -226,11 +248,11 @@ projectUid 为持久 UUID，projectId 为当前会话句柄。工程允许同名
 {"v":1,"id":"v2","cmd":"variable.create","params":{"projectId":"1","scope":"task","taskId":"83b139ba-8636-4260-93d5-108dcf10a412","name":"threshold","type":"Int32","temporary":true,"value":128}}
 {"v":1,"id":"v2","ok":true,"result":{"variableId":"1"}}
 {"v":1,"id":"v3","cmd":"variable.list","params":{"projectId":"1","scope":"task","taskId":"83b139ba-8636-4260-93d5-108dcf10a412"}}
-{"v":1,"id":"v3","ok":true,"result":{"variables":[{"variableId":"1","name":"threshold","type":"Int32","temporary":true}]}}
+{"v":1,"id":"v3","ok":true,"result":{"variables":[{"variableId":"1","name":"threshold","type":"Int32","temporary":true,"isAuto":false}]}}
 {"v":1,"id":"v4","cmd":"variable.get","params":{"projectId":"1","scope":"project","name":"matched"}}
-{"v":1,"id":"v4","ok":true,"result":{"variableId":"1","name":"matched","type":"Bool","temporary":false,"value":true}}
+{"v":1,"id":"v4","ok":true,"result":{"variableId":"1","name":"matched","type":"Bool","temporary":false,"isAuto":false,"initialValue":false,"value":true}}
 {"v":1,"id":"v5","cmd":"variable.get","params":{"projectId":"1","scope":"task","taskId":"83b139ba-8636-4260-93d5-108dcf10a412","variableId":"1"}}
-{"v":1,"id":"v5","ok":true,"result":{"variableId":"1","name":"threshold","type":"Int32","temporary":true,"value":140,"initialValue":128}}
+{"v":1,"id":"v5","ok":true,"result":{"variableId":"1","name":"threshold","type":"Int32","temporary":true,"isAuto":false,"value":140,"initialValue":128}}
 {"v":1,"id":"v6","cmd":"variable.rename","params":{"projectId":"1","scope":"project","variableId":"1","name":"accepted"}}
 {"v":1,"id":"v6","ok":true,"result":{}}
 {"v":1,"id":"v7","cmd":"variable.setValue","params":{"projectId":"1","scope":"task","taskId":"83b139ba-8636-4260-93d5-108dcf10a412","variableId":"1","value":140}}
@@ -241,7 +263,17 @@ projectUid 为持久 UUID，projectId 为当前会话句柄。工程允许同名
 {"v":1,"id":"v9","ok":true,"result":{}}
 ```
 
-`value` 为当前值，只有临时变量的 `get` 结果含 `initialValue`。`setValue` 只改当前值；`setInitialValue` 只改临时变量下次打开时的初值，对普通变量报 `INVALID_PARAMS`。普通变量保存当前值。赋值先完整校验，失败不破坏旧值和绑定。
+**VIPR v10（TCP 协议版本仍为 1）。** 见 [SW-001](SW-001-工程存储.md)。
+
+| 命令 | 目标行为 |
+| --- | --- |
+| `variable.create` | 兼容只传 `value` 的客户端。可选传 `initialValue`，只给一项时同时初始化两值，都传时分别赋值 |
+| `variable.get` | 普通和临时变量均返回 `initialValue` 与 `value`。`get` 和 `list` 返回 `isAuto`，自动变量另提供 `nodeId`、`direction` 和 `slot` |
+| `variable.setInitialValue` | 普通和临时变量均可修改初始值，现有请求参数 `value` 保持不变 |
+| `variable.setValue` | 仅修改当前值 |
+| `variable.reset` | 通过作用域、任务 ID（任务变量）和变量 ID 定位，将初始值复制到当前值 |
+
+界面分别显示“初始值”和“当前值”。重开后读取已保存的当前值，禁止自动发送重置命令。两值按同一类型校验，非法赋值保持原值和绑定不变。
 
 ### 7.2 所有可用类型的 `type` / `value` 定义
 
@@ -349,7 +381,7 @@ projectUid 为持久 UUID，projectId 为当前会话句柄。工程允许同名
 1. `s1 → n1 → p1 → t1`：检查连接和目录，创建工程、任务。若类型列表为空，先部署插件并更新工具箱，或为旧式条目注册工厂。
 2. `v1 → v2 → n2 → b1 → b2 → t6`：创建输出和阈值变量，创建节点并绑定。示例假设测试节点接受 Int32 输入、Bool 输出。
 3. `p7 → r1 → r8`：首次保存、执行并等待。将 `r8` 的 `runId` 换为 `r1` 所返回的值；超时则用新请求 ID 继续查询，失败读 `error`。
-4. `v4 → p8 → p9`：执行状态为 `succeeded` 后读取结果，保存普通变量的新值，再关闭。用 `project.open` 打开刚保存的路径后重新绑定，临时变量从初值恢复。
+4. `v4 → p8 → p9`：执行状态为 `succeeded` 后读取结果，保存普通变量的新值，再关闭。用 `project.open` 打开刚保存的路径后重新绑定，普通和临时变量均恢复已保存的当前值。
 
 实施分四步：
 

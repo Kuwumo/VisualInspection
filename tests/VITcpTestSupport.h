@@ -52,7 +52,7 @@ public:
         if (input && output && input->type() == vi::core::VITypeId::Int32 &&
             output->type() == vi::core::VITypeId::Bool) {
             static_cast<vi::core::VIBasicVariant<bool>*>(output)->value =
-                static_cast<vi::core::VIBasicVariant<std::int32_t>*>(input)->value > 0;
+                static_cast<const vi::core::VIBasicVariant<std::int32_t>*>(input)->value > 0;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }

@@ -44,6 +44,9 @@ public:
 
 private:
     friend class VIProjectManager;
+    VIVariableManager& ownerOf(const VIStoredVariable& variable);
+    const VIVariableManager& ownerOf(const VIStoredVariable& variable) const;
+    std::size_t variableCount() const noexcept;
     VIProjectSnapshot snapshot() const;
     void markSaved(std::vector<VIStoredVariable> variables) noexcept;
     std::vector<VIStoredVariable> collectVariables() const;

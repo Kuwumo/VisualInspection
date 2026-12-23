@@ -92,6 +92,10 @@ void exercise(const fs::path& work) {
     check(read(file)==first+"\r\n" && value(0).boolean && value(1).text==first &&
           fs::equivalent(fs::u8path(value(2).text),file) && value(3).unsignedInteger==first.size()+2 &&
           value(4).integer==0 && value(5).text.empty(), "formatted output and byte count");
+    for (const auto& item : core.listVariables(id,{false,taskId,"n"}))
+        if (item.slot == 1)
+            check(core.variable(id,{false,taskId,"n"},item.variableId,{}).value.text == first,
+                  "Explicitly bound result stays visible to downstream readers");
     core.saveProject(id);
     core.closeProject(id,false);
     id = core.openProject(project);
@@ -178,7 +182,7 @@ void exercise(const fs::path& work) {
     check(sqlite3_open(project.u8string().c_str(), &db)==SQLITE_OK, "open migration fixture");
     check(sqlite3_exec(db, "ALTER TABLE task_nodes DROP COLUMN input_defaults; ALTER TABLE task_nodes DROP COLUMN legacy_inputs;"
                            "ALTER TABLE task_nodes DROP COLUMN config; ALTER TABLE task_nodes DROP COLUMN bindings;"
-                           "ALTER TABLE tasks DROP COLUMN name; INSERT INTO project_metadata SELECT 'name',name FROM project; DROP TABLE project; ALTER TABLE project_metadata RENAME TO project;PRAGMA user_version=4;",nullptr,nullptr,nullptr)==SQLITE_OK, "simulate v4");
+                           "CREATE TABLE legacy_vars AS SELECT is_project,is_task,task_id,id,name,category,type_id,is_temporary,value FROM variables WHERE is_node=0; DROP TABLE variables; ALTER TABLE legacy_vars RENAME TO variables; ALTER TABLE tasks DROP COLUMN name; INSERT INTO project_metadata SELECT 'name',name FROM project; DROP TABLE project; ALTER TABLE project_metadata RENAME TO project;PRAGMA user_version=4;",nullptr,nullptr,nullptr)==SQLITE_OK, "simulate v4");
     sqlite3_close(db);
     id=core.openProject(project);
     taskId = core.listTasks(id).at(0).taskId;
@@ -187,7 +191,7 @@ void exercise(const fs::path& work) {
     core.saveProject(id);
     core.closeProject(id,false);
     id=core.openProject(project);
-    check(core.nodeConfig(id,taskId,"n")==config.dump(), "v4 to v8");
+    check(core.nodeConfig(id,taskId,"n")==config.dump(), "v4 to v10");
 }
 
 void slotMode(const fs::path& work) {
@@ -238,6 +242,22 @@ void slotMode(const fs::path& work) {
     core.saveProject(id);
     core.closeProject(id,false);
     id=core.openProject(project);
+    check(core.listVariables(id,scope).size()==4, "Task scope must exclude node variables");
+    const VIVariableScope producer{false,taskId,"n"};
+    const auto savedVars = core.listVariables(id, producer);
+    check(savedVars.size()==6, "Only outputs are public");
+    std::uint64_t textOutput = 0;
+    unsigned outputs = 0;
+    for (const auto& item : savedVars) {
+        if (item.nodeId != "n" || item.direction != "output") continue;
+        ++outputs;
+        if (item.slot == 1) textOutput = item.variableId;
+        auto result = core.variable(id, producer, item.variableId, std::nullopt);
+        check(result.temporary && result.initialValue.has_value(), "Output is a persisted temporary");
+        if (item.slot == 0) check(result.value.boolean && !result.initialValue->boolean, "Saved success");
+        if (item.slot == 1) check(result.value.text == "true:1:1.2" && result.initialValue->text.empty(), "Saved text");
+    }
+    check(outputs == 6 && read(file) == "true:1:1.2", "Restore six outputs without running");
     check(get(250).source=="variable" && get(251).source=="instance","restore defaults and bindings");
     core.unbindNode(id,taskId,"n","input",250);
     core.unbindNode(id,taskId,"n","input",2);
@@ -263,6 +283,17 @@ void slotMode(const fs::path& work) {
     run(core,id,false);
     check(read(file)=="false,工位1,18446744073709551615,0","invalid option does not truncate");
     core.setInputDefault(id,taskId,"n",255,std::nullopt);
+    core.createNode(id,taskId,"consumer","System.Text","consumer");
+    core.bindNode(id,taskId,"consumer","input",1,producer,textOutput);
+    reject("READ_ONLY",[&]{core.setVariableValue(id,producer,textOutput,v);});
+    reject("INVALID_BINDING",[&]{core.bindNode(id,taskId,"n","input",1,producer,textOutput);});
+    reject("INVALID_BINDING",[&]{core.bindNode(id,taskId,"consumer","output",1,producer,textOutput);});
+    reject("INVALID_BINDING",[&]{core.moveNode(id,taskId,"consumer",0);});
+    reject("NODE_IN_USE",[&]{core.removeNode(id,taskId,"n");});
+    core.unbindNode(id,taskId,"consumer","input",1);
+    core.removeNode(id,taskId,"consumer");
+    core.removeNode(id,taskId,"n");
+    check(core.listVariables(id,scope).size()==4, "Only user variables survive node removal");
     core.closeProject(id,true);
 
     // Simulate an old toolbox where 250 was data, using an integer instead of a separator.
@@ -270,8 +301,8 @@ void slotMode(const fs::path& work) {
     check(sqlite3_open(project.u8string().c_str(),&db)==SQLITE_OK,"open v5 fixture");
     check(sqlite3_exec(db,R"(ALTER TABLE task_nodes DROP COLUMN input_defaults;
         ALTER TABLE task_nodes DROP COLUMN legacy_inputs;
-        UPDATE task_nodes SET bindings='[{"input":true,"project":false,"slot":250,"id":2}]';
-        ALTER TABLE tasks DROP COLUMN name; INSERT INTO project_metadata SELECT 'name',name FROM project; DROP TABLE project; ALTER TABLE project_metadata RENAME TO project;PRAGMA user_version=5;)",nullptr,nullptr,nullptr)==SQLITE_OK,"v5 fixture");
+        UPDATE task_nodes SET bindings='[{"input":true,"project":false,"slot":250,"id":'||(SELECT id FROM variables WHERE name='b')||'}]';
+        CREATE TABLE legacy_vars AS SELECT is_project,is_task,task_id,id,name,category,type_id,is_temporary,value FROM variables WHERE is_node=0; DROP TABLE variables; ALTER TABLE legacy_vars RENAME TO variables; ALTER TABLE tasks DROP COLUMN name; INSERT INTO project_metadata SELECT 'name',name FROM project; DROP TABLE project; ALTER TABLE project_metadata RENAME TO project;PRAGMA user_version=5;)",nullptr,nullptr,nullptr)==SQLITE_OK,"v5 fixture");
     sqlite3_close(db);
     id=core.openProject(project);
     taskId = core.listTasks(id).at(0).taskId;
@@ -281,7 +312,92 @@ void slotMode(const fs::path& work) {
     core.saveProject(id);
     core.closeProject(id,false);
     id=core.openProject(project);
-    check(core.node(id,taskId,"n").legacyInputs && get(250).effective.integer==1,"v5 to v8 retains layout");
+    check(core.node(id,taskId,"n").legacyInputs && get(250).effective.integer==1,"v5 to v10 retains layout");
+}
+
+void nodeScopes(const fs::path& work) {
+    VICore core;
+    core.loadSoftwareConfig(DEFAULT_SOFTWARE_CONFIG);
+    vi::protocol::VIProtocol protocol(core, nullptr, work);
+    auto id = core.createProject("scopes");
+    const auto task = core.createTask(id,"pipeline");
+    const auto other = core.createTask(id,"other");
+    const auto path = work / "pipeline.vipro";
+    const VIVariableScope producer{false,task,"source"};
+    const VIVariableScope consumer{false,task,"sink"};
+    core.createNode(id,task,"source","System.Text","source");
+    core.createNode(id,task,"sink","System.Text","sink");
+    core.createNode(id,other,"sink","System.Text","sink");
+    auto set = [&](const char* node, unsigned slot, const std::string& value) {
+        core.setInputDefault(id,task,node,slot,Json{{"type","String"},{"value",value}}.dump());
+    };
+    set("source",0,"source.txt");
+    set("source",1,"abc");
+    set("sink",0,"sink.txt");
+    check(core.listVariables(id,{false,task}).empty(), "Node creation must not allocate task variables");
+    int request = 0;
+    auto send = [&](const char* cmd, Json params) {
+        params["projectId"] = std::to_string(id);
+        Json message{{"v",1},{"cmd",cmd},{"id",std::to_string(++request)},{"params",params}};
+        return vi::json::parse(call(protocol,message.dump()));
+    };
+    Json scope{{"scope","node"},{"taskId",task},{"nodeId","source"}};
+    const auto outputs = send("variable.list",scope).at("result").at("variables");
+    check(outputs.size()==6, "TCP only exposes the six output slots");
+    std::uint64_t text = 0;
+    for (const auto& output : outputs) {
+        check(output["direction"]=="output","Input variables must remain private");
+        if (output["slot"]==1) text = std::stoull(output.at("variableId").get<std::string>());
+    }
+    check(text!=0, "Missing text output");
+    scope["variableId"]=std::to_string(text);
+    Json target{{"taskId",task},{"nodeId","sink"}};
+    Json binding = target;
+    binding["direction"]="input";
+    binding["slot"]=1;
+    binding["variable"]=scope;
+    check(send("node.bind",binding).at("ok")==true, "Bind public output via TCP");
+    auto tamper = scope;
+    tamper["value"]="overwrite";
+    check(send("variable.setValue",tamper).at("error").at("code")=="READ_ONLY", "TCP rejects output edits");
+    reject("INVALID_BINDING",[&]{core.bindNode(id,other,"sink","input",1,producer,text);});
+    reject("INVALID_BINDING",[&]{core.bindNode(id,task,"source","input",2,consumer,text);});
+    reject("INVALID_BINDING",[&]{core.bindNode(id,task,"sink","input",1,producer,1);});
+    reject("NOT_FOUND",[&]{core.variable(id,producer,1,{});});
+    reject("INVALID_BINDING",[&]{core.moveNode(id,task,"source",1);});
+    core.saveProjectAs(id,path,false);
+    run(core,id);
+    check(read(work/"sink.txt")=="abc\r\n","Downstream sees current upstream output");
+    core.saveProject(id);
+    core.closeProject(id,false);
+    id = core.openProject(path);
+    check(send("node.bindings",target).at("result").at("bindings").at(0).at("variable")==scope,
+          "Restore fully qualified output reference");
+    check(send("variable.get",scope).at("result").at("value")=="abc","Restore node output");
+    set("source",1,"new");
+    run(core,id);
+    check(read(work/"sink.txt")=="abc\r\nnew\r\n","Live reference after reload");
+    core.closeProject(id,true);
+
+    // Simulate a v9 file: all automatic IDs were unique within each task.
+    sqlite3* db=nullptr;
+    check(sqlite3_open(path.u8string().c_str(),&db)==SQLITE_OK,"Open v9 fixture");
+    check(sqlite3_exec(db,R"(
+        CREATE TABLE legacy AS SELECT is_project,1 AS is_task,task_id,
+            CAST(CAST(id AS INTEGER)+CASE WHEN node_id='sink' THEN 100 ELSE 0 END AS TEXT) AS id,
+            name,category,type_id,is_temporary,value,initial_value,is_auto,node_id,direction,slot FROM variables;
+        DROP TABLE variables;
+        ALTER TABLE legacy RENAME TO variables;
+        UPDATE task_nodes SET bindings=json_remove(bindings,'$[0].nodeId') WHERE bindings<>'[]';
+        PRAGMA user_version=9;)",nullptr,nullptr,nullptr)==SQLITE_OK,"Prepare v9");
+    sqlite3_close(db);
+    id=core.openProject(path);
+    check(core.bindings(id,task,"sink").at(0).scope.nodeId=="source","Recover v9 source node");
+    check(core.listVariables(id,{false,task}).empty(),"Migrated automatic outputs are node-local");
+    core.saveProject(id);
+    core.closeProject(id,false);
+    id=core.openProject(path);
+    check(core.bindings(id,task,"sink").at(0).scope.nodeId=="source","Persist migrated binding");
 }
 
 void stress(const fs::path& work) {
@@ -315,6 +431,7 @@ int main() try {
     const auto work = makeWork("vi-text-test");
     exercise(work);
     slotMode(work);
+    nodeScopes(work);
     stress(work);
     fs::remove_all(work);
     return 0;

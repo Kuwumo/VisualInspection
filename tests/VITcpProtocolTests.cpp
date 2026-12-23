@@ -20,7 +20,7 @@ const char* commands[] = {
     "node.initialize", "node.release", "node.bind", "node.unbind", "node.bindings", "node.config.get", "node.config.set",
     "node.default.get", "node.default.set", "node.default.clear",
     "variable.create", "variable.list", "variable.get", "variable.rename", "variable.setValue",
-    "variable.setInitialValue", "variable.remove",
+    "variable.setInitialValue", "variable.reset", "variable.remove",
     "project.run", "task.run", "node.run", "run.status", "run.stop", "run.wait", "run.latest",
     "log.get", "log.update", "log.reload", "log.write"};
 
@@ -116,7 +116,7 @@ void catalog() {
     const auto work = makeWork("vi-protocol-catalog");
     vi::core::VICore core;
     vi::protocol::VIProtocol protocol(core, nullptr, work);
-    check(sizeof(commands) / sizeof(commands[0]) == 62, "V3 command count");
+    check(sizeof(commands) / sizeof(commands[0]) == 63, "V3 command count");
     int index = 0;
     for (const char* cmd : commands) {
         const auto reply = call(protocol, std::string("{\"v\":1,\"id\":\"c") + std::to_string(index++) +

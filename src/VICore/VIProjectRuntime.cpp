@@ -38,11 +38,13 @@ VIProjectRuntime::VIProjectRuntime(VIProjectSnapshot snapshot, bool unsaved,
           }
       }) {
     for (const auto& record : data_.tasks) {
-        tasks_.try_emplace(record.id, record.id).first->second.projectVariables_ = &variables_;
+        auto& restored = tasks_.try_emplace(record.id, record.id).first->second;
+        restored.projectVariables_ = &variables_;
+        for (const auto& node : record.nodes) restored.addNodeVariables(node.id);
     }
     for (const auto& record : savedVariables_) {
         try {
-            auto& owner = record.taskId.empty() ? variables_ : task(record.taskId).variables();
+            auto& owner = ownerOf(record);
             owner.restore(record);
         } catch (const std::exception& error) {
             const auto owner = record.taskId.empty() ? "Project" : "Task '" + record.taskId + "'";
@@ -53,6 +55,33 @@ VIProjectRuntime::VIProjectRuntime(VIProjectSnapshot snapshot, bool unsaved,
     for (const auto& record : data_.tasks) {
         attachNodes(record.id, factories);
     }
+    // Initializers may write outputs. Reapply the saved payloads in place so bindings stay valid.
+    for (const auto& saved : savedVariables_) {
+        auto& owner = ownerOf(saved);
+        if (detail::encodeValue(*owner.find(saved.id)) != saved.value)
+            owner.setValue(saved.id, detail::decodeValue(saved.type, saved.value));
+    }
+    // Slots synthesized for older projects are part of the load baseline, not user edits.
+    if (variableCount() != savedVariables_.size()) savedVariables_ = collectVariables();
+}
+
+const VIVariableManager& VIProjectRuntime::ownerOf(const VIStoredVariable& variable) const {
+    if (variable.taskId.empty()) return variables_;
+    const auto& task = tasks_.at(variable.taskId);
+    return variable.owner ? task.nodeVariables(variable.owner->nodeId) : task.variables();
+}
+
+VIVariableManager& VIProjectRuntime::ownerOf(const VIStoredVariable& variable) {
+    return const_cast<VIVariableManager&>(std::as_const(*this).ownerOf(variable));
+}
+
+std::size_t VIProjectRuntime::variableCount() const noexcept {
+    auto count = variables_.size();
+    for (const auto& pair : tasks_) {
+        count += pair.second.variables().size();
+        for (const auto& scope : pair.second.nodeVariables_) count += scope.second->size();
+    }
+    return count;
 }
 
 void VIProjectRuntime::setLogger(vi::log::VILogger* logger) noexcept {
@@ -74,6 +103,7 @@ std::vector<VIStoredVariable> VIProjectRuntime::collectVariables() const {
     variables_.appendSnapshot(result);
     for (const auto& pair : tasks_) {
         pair.second.variables().appendSnapshot(result);
+        for (const auto& scope : pair.second.nodeVariables_) scope.second->appendSnapshot(result);
     }
     return result;
 }
@@ -98,22 +128,18 @@ bool VIProjectRuntime::hasUnsavedChanges() const noexcept {
     }
     // 节点可以直接写入变量，不一定经过 setValue。一次只比较一个值。
     try {
-        std::size_t count = variables_.size();
-        for (const auto& pair : tasks_) {
-            count += pair.second.variables().size();
-        }
-        if (count != savedVariables_.size()) {
+        if (variableCount() != savedVariables_.size()) {
             return true;
         }
         for (const auto& saved : savedVariables_) {
-            const auto& owner = saved.taskId.empty() ? variables_ : tasks_.at(saved.taskId).variables();
+            const auto& owner = ownerOf(saved);
             const auto* current = owner.find(saved.id);
             if (!current || current->name() != saved.name || current->type() != saved.type ||
                 owner.isTemporary(saved.id) != saved.temporary) {
                 return true;
             }
-            if (saved.temporary ? owner.initialValues_.at(saved.id) != saved.value
-                                : detail::encodeValue(*current) != saved.value) {
+            if (owner.initialValues_.at(saved.id) != saved.initial ||
+                detail::encodeValue(*current) != saved.value) {
                 return true;
             }
         }

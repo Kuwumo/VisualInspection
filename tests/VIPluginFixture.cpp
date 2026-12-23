@@ -2,7 +2,7 @@
 #include <atomic>
 
 #if defined(FIXTURE_Old)
-VI_PLUGIN_EXPORT unsigned int VI_PLUGIN_CALL getApiVersion() noexcept { return 0; }
+VI_PLUGIN_EXPORT unsigned int VI_PLUGIN_CALL getApiVersion() noexcept { return 1; }
 #elif defined(FIXTURE_Missing)
 VI_PLUGIN_EXPORT unsigned int VI_PLUGIN_CALL getApiVersion() noexcept { return vi::plugin::apiVersion; }
 #else
