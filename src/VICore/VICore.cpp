@@ -270,6 +270,7 @@ struct VICore::Impl {
     // Members are destroyed in reverse order. All tasks must die before their DLLs.
     detail::VIPluginManager plugins;
     VIProjectManager manager;
+    // 创建节点前再解析来源。保留失败原因，便于区分配置缺失、禁用、宿主未注册和插件加载失败。
     VITask::Factory resolve(const std::string& key) {
         if (!software || !software->toolbox.sources.count(key)) return {nullptr, nullptr, {}, "Unknown type"};
         const auto& source = software->toolbox.sources.at(key);
@@ -500,6 +501,7 @@ void VICore::loadToolbox(const std::filesystem::path& path) {
 void VICore::loadSoftwareConfig(const std::filesystem::path& path) {
     if (impl_->software) fail("TOOLBOX_INVALID", "软件配置已加载");
     try {
+        // 先在局部配置中检查插件与宿主工厂是否重名，全部通过后才让核心持有这份配置。
         auto config = detail::readSoftwareConfig(path, version());
         for (const auto& [key, source] : config.toolbox.sources)
             if (!source.library.empty() && impl_->manager.factories().count(key))
@@ -512,6 +514,8 @@ void VICore::loadSoftwareConfig(const std::filesystem::path& path) {
     }
 }
 
+// 列表按配置顺序过滤禁用项、缺少工厂的宿主类型和空组。
+// 枚举不会加载 DLL，插件可见也可能加载失败。
 std::vector<VINodeGroupView> VICore::nodeTypes() const {
     std::vector<VINodeGroupView> result;
     const auto& toolbox = impl_->requireToolbox();
@@ -732,15 +736,17 @@ void VICore::removeMetadata(std::uint64_t projectId, const std::string& key) {
     }
 }
 
-void VICore::createTask(std::uint64_t projectId, std::string taskId) {
+std::string VICore::createTask(std::uint64_t projectId, std::string name) {
+    std::string id;
     try {
-        impl_->requireProject(projectId, true).createTask(std::move(taskId));
+        id = impl_->requireProject(projectId, true).createTask(std::move(name));
     } catch (const VIFault&) {
         throw;
     } catch (const std::exception& error) {
         throw VIFault(mapException(error));
     }
     logAt(impl_->logger, 1, "已创建任务");
+    return id;
 }
 
 std::vector<VITaskView> VICore::listTasks(std::uint64_t projectId) const {
@@ -749,7 +755,7 @@ std::vector<VITaskView> VICore::listTasks(std::uint64_t projectId) const {
     const auto& records = project.data().tasks;
     for (std::size_t index = 0; index < records.size(); ++index) {
         auto& task = project.task(records[index].id);
-        result.push_back({records[index].id, index, records[index].selected, task.nodeCount(), task.isRunning()});
+        result.push_back({records[index].id, records[index].name, index, records[index].selected, task.nodeCount(), task.isRunning()});
     }
     return result;
 }
@@ -982,6 +988,7 @@ VIInputView VICore::inputDefault(std::uint64_t projectId, const std::string& tas
         const auto& record = task.definition(nodeId);
         validateInput(impl_->requireToolbox(), record, slot);
         VIInputView view;
+        // 实例默认值和当前生效值分别返回，客户端可在槽位已绑定变量时查看解除绑定后的备用配置。
         if (auto it = record.inputDefaults.find(slot); it != record.inputDefaults.end())
             view.instanceDefaultJson = it->second;
         const auto* value = task.effectiveInput(nodeId, slot);

@@ -38,6 +38,7 @@ namespace {
     throw std::runtime_error(stage + " (Win32 " + std::to_string(code) + ")");
 }
 
+// 插件根目录跟随宿主可执行文件，切换工作目录或打开其他工程不会改变插件搜索位置。
 fs::path resolve(const fs::path& relative) {
     std::wstring exe(32768, L'\0');
     auto size = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
@@ -51,6 +52,7 @@ fs::path resolve(const fs::path& relative) {
         if (flags == INVALID_FILE_ATTRIBUTES) winError("GetFileAttributesW", GetLastError());
         if (flags & FILE_ATTRIBUTE_REPARSE_POINT) throw std::runtime_error("Plugin path crosses reparse point");
     }
+    // 按文件系统解析后的实际路径检查目录边界，同时排除目录等非普通文件。
     auto canonical = fs::canonical(file);
     auto suffix = canonical.lexically_relative(fs::canonical(root));
     if (suffix.empty() || *suffix.begin() == ".." || !fs::is_regular_file(canonical))
@@ -77,12 +79,14 @@ VITask::Factory VIPluginManager::load(const std::string& library) {
 #ifdef _WIN32
     const auto relative = pluginPath(library);
     std::lock_guard<std::mutex> lock(mutex_);
+    // 已加载的模块由管理器缓存，同一插件的多个节点复用创建和销毁函数。
     if (auto it = modules_.find(relative); it != modules_.end()) return it->second->factory;
     const auto file = resolve(relative);
     auto module = std::make_shared<Module>();
     module->handle = LoadLibraryExW(file.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
                                    LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!module->handle) winError("LoadLibraryExW", GetLastError());
+    // 先核对插件接口版本，再取得节点工厂，避免用不兼容的接口创建实例。
     const auto version = symbol<plugin::GetApiVersion>(module->handle, "getApiVersion")();
     if (version != plugin::apiVersion)
         throw std::runtime_error("Unsupported plugin API version " + std::to_string(version));

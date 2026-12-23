@@ -75,7 +75,7 @@ void VIProjectManager::createProject(std::string name) {
     detail::validateProjectName(name);
     VIProjectSnapshot snapshot;
     snapshot.project.name = std::move(name);
-    snapshot.project.identity = {detail::newProjectUid(), detail::utcNow(), std::nullopt};
+    snapshot.project.identity = {detail::newUuid(), detail::utcNow(), std::nullopt};
     activateNew(std::move(snapshot), {});
 }
 
@@ -137,7 +137,7 @@ void VIProjectManager::saveProject(const std::filesystem::path& path) {
     auto& identity = snapshot.project.identity;
     identity.updatedAt = detail::utcNow();
     if (!entry.path.empty() && id != current_) {
-        identity.uid = detail::newProjectUid();
+        identity.uid = detail::newUuid();
         identity.createdAt = identity.updatedAt;
     }
     detail::writeProject(destination, snapshot, id != current_, entry.runtime.removedKeys_);

@@ -35,7 +35,7 @@ public:
     void setLogger(vi::log::VILogger* logger) noexcept;
     vi::log::VILogger* logger() const noexcept { return logger_; }
 
-    void createTask(std::string id);
+    std::string createTask(std::string name);
     void removeTask(std::string_view id);
     void moveTask(std::string_view id, std::size_t index);
     void setTaskSelected(std::string_view id, bool selected);

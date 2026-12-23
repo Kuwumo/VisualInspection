@@ -38,7 +38,8 @@ struct VIProjectNode {
 };
 
 struct VIProjectTask {
-    std::string id;
+    std::string id;   // 持久 UUID，节点和任务变量通过该键关联。
+    std::string name; // 仅用于展示，同一工程内允许重名。
     bool selected = true;
     std::vector<VIProjectNode> nodes;
 };

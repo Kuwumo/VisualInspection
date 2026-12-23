@@ -120,17 +120,20 @@ void projectTasks() {
     auto& project = manager.requireProject();
     auto& count = dynamic_cast<VIBasicVariant<std::int32_t>&>(
         project.variables().create("count", VITypeId::Int32));
-    project.createTask("source");
+    const auto sourceId = project.createTask("source");
     project.createTask("empty");
-    project.createTask("check");
-    expectError<std::invalid_argument>([&] { project.createTask("source"); });
+    const auto checkId = project.createTask("check");
+    const auto duplicate = project.createTask("source");
+    check(duplicate != sourceId && sourceId.size() == 36 && sourceId[14] == '4', "Distinct task UUIDs");
+    expectError<std::out_of_range>([&] { project.task("source"); });
+    project.removeTask(duplicate);
     expectError<std::invalid_argument>([&] { project.createTask(""); });
     expectError<std::out_of_range>([&] { project.setTaskSelected("unknown", true); });
-    const auto& output = createProbe(project.task("source"), args("n", producer));
-    const auto& input = createProbe(project.task("check"), args("n", consumer));
+    const auto& output = createProbe(project.task(sourceId), args("n", producer));
+    const auto& input = createProbe(project.task(checkId), args("n", consumer));
     auto* original = input.getInput(255);
-    project.task("source").bindOutput("n", 0, &count);
-    project.task("check").bindInput("n", 255, &count);
+    project.task(sourceId).bindOutput("n", 0, &count);
+    project.task(checkId).bindInput("n", 255, &count);
     check(output.getOutput(0) == &count && input.getInput(255) == &count, "Shared variable");
     int reads = 0;
     producer.run = [&](VINode& node) {
@@ -141,18 +144,18 @@ void projectTasks() {
     };
     project.run(runner, false);
     check(reads == 1 && count.value == 1, "Default selection");
-    project.setTaskSelected("source", false);
-    project.setTaskSelected("check", false);
+    project.setTaskSelected(sourceId, false);
+    project.setTaskSelected(checkId, false);
     events.clear();
     project.run(runner, false);
     check(events.empty(), "No selected nodes");
     expectError<std::logic_error>([&] { project.run(runner, true); });
-    project.setTaskSelected("source", true);
+    project.setTaskSelected(sourceId, true);
     project.run(runner, false);
     check(count.value == 2 && reads == 1, "Skip unselected task");
-    start(runner, project.task("check"), false);
+    start(runner, project.task(checkId), false);
     check(reads == 2, "Explicit execution of one task");
-    project.setTaskSelected("check", true);
+    project.setTaskSelected(checkId, true);
     auto consume = consumer.run;
     consumer.run = [&](VINode& node) {
         consume(node);
@@ -167,13 +170,13 @@ void projectTasks() {
     project.run(runner, true);
     expectError<std::runtime_error>([&] { runner.wait(); });
     check(reads == 5 && events.back() == "n.post", "Project failure must finish cleanup");
-    project.task("check").bindInput("n", 255, nullptr);
+    project.task(checkId).bindInput("n", 255, nullptr);
     check(input.getInput(255) == original, "Restore task default");
-    project.removeTask("source");
-    check(events.back() == "n.release" && project.task("check").nodeCount() == 1, "Task removal");
-    expectError<std::out_of_range>([&] { project.task("source").nodeCount(); });
-    project.task("check").removeNode("n");
-    check(project.task("check").nodeCount() == 0, "Remove named task node");
+    project.removeTask(sourceId);
+    check(events.back() == "n.release" && project.task(checkId).nodeCount() == 1, "Task removal");
+    expectError<std::out_of_range>([&] { project.task(sourceId).nodeCount(); });
+    project.task(checkId).removeNode("n");
+    check(project.task(checkId).nodeCount() == 0, "Remove named task node");
 }
 
 void independentProjects() {
@@ -190,15 +193,15 @@ void independentProjects() {
         auto& project = manager.requireProject();
         auto& value = dynamic_cast<VIBasicVariant<std::int32_t>&>(
             project.variables().create("count", VITypeId::Int32));
-        project.createTask("task");
-        createProbe(project.task("task"), args("node", context));
-        project.task("task").bindOutput("node", 0, &value);
+        const auto taskId = project.createTask("task");
+        createProbe(project.task(taskId), args("node", context));
+        project.task(taskId).bindOutput("node", 0, &value);
         return &value;
     };
     const auto* a = makeProject(left);
     const auto first = manager.currentProjectId();
     const auto* original = manager.currentProject();
-    manager.requireProject().setTaskSelected("task", false);
+    manager.requireProject().setTaskSelected(manager.currentProject()->tasks.at(0).id, false);
     const auto* b = makeProject(right);
     const auto second = manager.currentProjectId();
     check(first && second && first != second &&
@@ -209,7 +212,7 @@ void independentProjects() {
     manager.switchProject(first);
     manager.requireProject().run(runner, false);
     check(a->value == 0 && b->value == 1, "Unselected task stayed disabled");
-    manager.requireProject().setTaskSelected("task", true);
+    manager.requireProject().setTaskSelected(manager.currentProject()->tasks.at(0).id, true);
     manager.requireProject().run(runner, false);
     check(a->value == 1 && b->value == 1, "Binding survived switching");
     manager.requireProject().rename("Renamed");
@@ -221,7 +224,7 @@ void independentProjects() {
           "Close releases only one project");
     expectError<std::out_of_range>([&] { manager.switchProject(first); });
     manager.requireProject().run(runner, false);
-    check(b->value == 2 && manager.requireProject().task("task").nodeCount() == 1, "Surviving project still runnable");
+    check(b->value == 2 && manager.requireProject().task(manager.currentProject()->tasks.at(0).id).nodeCount() == 1, "Surviving project still runnable");
     manager.closeProject(true);
     check(!manager.currentProject() && manager.projectIds().empty() && !manager.currentProjectId(),
           "Closing final project clears current selection");
@@ -241,10 +244,10 @@ void stopProject() {
     VITaskRunner runner;
     manager.createProject("Inspection");
     auto& project = manager.requireProject();
-    project.createTask("first");
-    project.createTask("second");
-    createProbe(project.task("first"), args("a", first));
-    createProbe(project.task("second"), args("b", second));
+    const auto firstId = project.createTask("first");
+    const auto secondId = project.createTask("second");
+    createProbe(project.task(firstId), args("a", first));
+    createProbe(project.task(secondId), args("b", second));
     project.run(runner, true);
     entered.get_future().wait();
     expectError<std::logic_error>([&] { VITaskRunner::Edit edit(runner); });

@@ -27,6 +27,7 @@
 
 namespace vi::protocol {
 namespace {
+// 单帧按字节限长。请求编号按连接累计，达到上限后要求重连，以限制去重集合占用的内存。
 constexpr std::size_t maxFrame = 1048576;
 constexpr std::size_t maxIds = 65536;
 
@@ -37,6 +38,7 @@ const Json* lookup(const Json& object, std::string_view key) {
     return it == object.end() ? nullptr : &*it;
 }
 
+// JSON 库可能把正整数保存为无符号数，转为有符号数前先检查上界，避免大值变成负数。
 std::int64_t signedNumber(const Json& value) {
     if (!value.is_number_integer() || (value.is_number_unsigned() && value.get<std::uint64_t>() > INT64_MAX))
         throw vi::core::VIFault({"INVALID_PARAMS", "整数超出范围或格式无效", {}});
@@ -87,6 +89,7 @@ std::vector<std::uint8_t> base64Decode(std::string_view text) {
         if (text[i + 2] != '=') out.push_back(static_cast<std::uint8_t>(n >> 8));
         if (text[i + 3] != '=') out.push_back(static_cast<std::uint8_t>(n));
     }
+    // 重新编码后逐字节比较，拒绝填充位置或末尾补位不规范的表示。
     if (base64Encode(out) != text) {
         throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "Base64 无效", {}});
     }
@@ -133,6 +136,7 @@ bool optionalBool(const Json& object, std::string_view key, bool fallback) {
     return field->get<bool>();
 }
 
+// 工程和运行等数值编号采用无前导零的正整数字符串。请求信封中的 id 另有字符规则。
 std::uint64_t parseId(std::string_view text) {
     if (text.empty() || text.front() == '0') {
         throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "编号格式无效", {}});
@@ -219,6 +223,7 @@ std::string typeName(vi::core::VITypeId type) {
 
 vi::core::VIValue parseValue(vi::core::VITypeId type, const Json& json, int depth);
 
+// 根据调用方声明的类型解释 JSON。数组元素各自携带类型，递归时逐层限制嵌套深度。
 vi::core::VIValue parseValue(vi::core::VITypeId type, const Json& json, int depth) {
     vi::core::VIValue value;
     value.type = type;
@@ -232,6 +237,7 @@ vi::core::VIValue parseValue(vi::core::VITypeId type, const Json& json, int dept
         value.boolean = json.get<bool>();
         return value;
     }
+    // 普通字符串直接传文本，含任意字节的字符串可用 base64 对象，并记录其来源供回包时使用。
     if (type == VITypeId::String) {
         if (json.is_string()) {
             value.text = json.get_ref<const std::string&>();
@@ -252,6 +258,7 @@ vi::core::VIValue parseValue(vi::core::VITypeId type, const Json& json, int dept
         value.bytes = base64Decode(json.at("base64").get_ref<const std::string&>());
         return value;
     }
+    // 数组保留元素的编号、名称和类型。元素编号特许使用 "0"，其余编号沿用正整数校验。
     if (type == VITypeId::Array) {
         if (depth >= 32 || !json.is_array()) {
             throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "数组无效或嵌套过深", {}});
@@ -307,6 +314,8 @@ vi::core::VIValue parseValue(vi::core::VITypeId type, const Json& json, int dept
         return value;
     }
     if (type == VITypeId::Float || type == VITypeId::Double) {
+        // 普通 JSON 数字只接受有限值。
+        // bits 用固定宽度的十六进制串表达浮点位型，可传递无穷大等特殊值。
         if (json.is_object() && json.contains("bits")) {
             const auto& bits = json.at("bits").get_ref<const std::string&>();
             const auto width = type == VITypeId::Float ? 8u : 16u;
@@ -342,6 +351,7 @@ vi::core::VIValue parseValue(vi::core::VITypeId type, const Json& json, int dept
         }
         return value;
     }
+    // 64 位整数用十进制字符串传输，避免客户端按双精度浮点数读取时丢失低位。
     if (type == VITypeId::Int64 || type == VITypeId::UInt64) {
         if (!json.is_string()) throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "64 位整数必须是字符串", {}});
         const auto& text = json.get_ref<const std::string&>();
@@ -379,6 +389,7 @@ vi::core::VIValue parseValue(vi::core::VITypeId type, const Json& json, int dept
     return value;
 }
 
+// 与 parseValue 的表示保持对应，尤其要区分数值、十进制字符串和携带原始字节的对象。
 Json encodeValue(const vi::core::VIValue& value) {
     using vi::core::VITypeId;
     switch (value.type) {
@@ -462,6 +473,8 @@ Json waitResult(const vi::core::VIRunView& run, bool timedOut) {
 }
 }
 
+// 每条控制连接独占一份会话状态。
+// 宿主在同一事件循环中依次调用 feed、poll 和 disconnect。
 struct VIProtocol::Impl {
     Impl(vi::core::VICore& core, vi::log::VILogger* logger, std::filesystem::path work)
         : core(core), logger(logger), work(std::move(work)) {}
@@ -501,6 +514,7 @@ struct VIProtocol::Impl {
                 throw vi::core::VIFault(vi::core::VIError{"PATH_DENIED", "工程路径不被允许", {}});
             }
         }
+        // 已有文件直接解析实际路径。新工程尚无文件可解析，先确认父目录存在，再拼回文件名。
         const auto root = std::filesystem::weakly_canonical(work / std::filesystem::u8path(core.settings().projectDirectory));
         auto path = work / std::filesystem::u8path(core.settings().projectDirectory) / std::filesystem::u8path(relative);
         std::filesystem::path resolved;
@@ -515,6 +529,7 @@ struct VIProtocol::Impl {
         }
         const auto rootText = root.generic_string();
         const auto pathText = resolved.generic_string();
+        // 比较时保留目录分隔符，避免把与根目录同名前缀的相邻目录误判为其子目录。
         if (pathText != rootText && pathText.rfind(rootText + "/", 0) != 0) {
             throw vi::core::VIFault(vi::core::VIError{"PATH_DENIED", "工程路径不被允许", {}});
         }
@@ -556,6 +571,7 @@ struct VIProtocol::Impl {
         return std::filesystem::relative(std::filesystem::u8path(absolute), root).generic_u8string();
     }
 
+    // 一次只处理去掉行尾的一帧。尽早提取字符串 id，使信封校验失败时也能关联原请求。
     std::string handle(const std::string& line) {
 
         Json request;
@@ -596,6 +612,7 @@ struct VIProtocol::Impl {
                     throw vi::core::VIFault(vi::core::VIError{"INVALID_REQUEST", "请求编号不合法", {}});
                 }
             }
+            // 通过信封校验后、执行命令前登记编号。即使命令失败或延迟回复，同一连接也不能复用该编号。
             if (ids.size() >= maxIds) {
                 close = true;
                 return errorLine(id, "RECONNECT_REQUIRED", "请求编号已用尽");
@@ -606,6 +623,7 @@ struct VIProtocol::Impl {
             const auto& command = cmd->get_ref<const std::string&>();
             log(0, "收到指令 " + command + " id=" + *id);
             auto result = dispatch(command, *params, *id);
+            // 空的 optional 表示稍后由 poll 回复，避免把等待中的请求提前包装成成功响应。
             if (!result) {
                 return {};
             }
@@ -659,12 +677,15 @@ struct VIProtocol::Impl {
             }
             return Json{{"types", std::move(types)}};
         }
+        // 前面的系统查询等命令已直接返回。
+        // 其余命令在运行期间按此清单放行，随后才进入各自的参数校验。
         const bool allowedWhileRunning = cmd.rfind("run.", 0) == 0 || cmd.rfind("log.", 0) == 0 ||
             cmd == "project.list" || cmd == "project.current" || cmd == "task.list" || cmd == "task.get" ||
             cmd == "node.types";
         if (!allowedWhileRunning && core.status().activeRunId) {
             throw vi::core::VIFault(vi::core::VIError{"BUSY", "工程正在执行", {}});
         }
+        // 三种启动命令与运行控制共用处理入口，必须先于按工程、任务和节点前缀的分发。
         if (cmd.rfind("run.", 0) == 0 || cmd == "project.run" || cmd == "task.run" || cmd == "node.run") {
             return runCommand(cmd, params, id);
         }
@@ -799,15 +820,14 @@ struct VIProtocol::Impl {
     }
 
     Json taskJson(const vi::core::VITaskView& task) {
-        return Json{{"taskId", task.taskId}, {"index", task.index}, {"selected", task.selected},
+        return Json{{"taskId", task.taskId}, {"name", task.name}, {"index", task.index}, {"selected", task.selected},
                     {"nodeCount", task.nodeCount}, {"running", task.running}};
     }
 
     std::optional<Json> taskCommand(const std::string& cmd, const Json& params) {
         if (cmd == "task.create") {
-            rejectUnknown(params, {"projectId", "taskId"});
-            core.createTask(projectId(params), requireString(params, "taskId"));
-            return Json::object();
+            rejectUnknown(params, {"projectId", "name"});
+            return Json{{"taskId", core.createTask(projectId(params), requireString(params, "name"))}};
         }
         if (cmd == "task.list") {
             rejectUnknown(params, {"projectId"});
@@ -875,6 +895,8 @@ struct VIProtocol::Impl {
     std::optional<Json> nodeCommand(const std::string& cmd, const Json& params) {
         if (cmd == "node.types") {
             rejectUnknown(params, {});
+            // 只输出客户端需要的端口定义。
+            // 单类型与候选类型列表分开编码，默认值还原为 JSON 值以保留类型。
             auto encodeSlots = [](const auto& slots) {
                 Json result = Json::array();
                 for (const auto& slot : slots) {
@@ -1039,6 +1061,8 @@ struct VIProtocol::Impl {
         throw vi::core::VIFault(vi::core::VIError{"UNKNOWN_COMMAND", "未知指令", {}});
     }
 
+    // 工程变量由整个工程共享，任务变量还需 taskId 定位。
+    // 拒绝作用域和任务编号互相矛盾的请求。
     vi::core::VIVariableScope scopeOf(const Json& params) {
         vi::core::VIVariableScope scope;
         const auto name = requireString(params, "scope");
@@ -1152,6 +1176,8 @@ struct VIProtocol::Impl {
             if (timeout < 0 || timeout > 60000) throw vi::core::VIFault(vi::core::VIError{"INVALID_PARAMS", "等待超时无效", {}});
             const auto status = core.runStatus(runId);
             const bool done = status.state != "running" && status.state != "stopping";
+            // 已结束或零超时就立即返回。
+            // 其余情况只保存请求编号、运行编号和单调时钟截止时间，不阻塞收包。
             if (done || timeout == 0) {
                 return waitResult(status, !done);
             }
@@ -1236,6 +1262,8 @@ std::vector<std::string> VIProtocol::feed(std::string_view bytes) {
     std::vector<std::string> replies;
     impl_->buffer.append(bytes);
     for (;;) {
+        // TCP 读取边界与请求边界无关。
+        // 循环取出完整行，未找到 LF 时保留尾部，超长则要求断开。
         const auto newline = impl_->buffer.find('\n');
         if (newline == std::string::npos) {
             if (impl_->buffer.size() > maxFrame) {
@@ -1247,6 +1275,7 @@ std::vector<std::string> VIProtocol::feed(std::string_view bytes) {
         }
         std::string line = impl_->buffer.substr(0, newline);
         impl_->buffer.erase(0, newline + 1);
+        // 兼容 CRLF。此时已取到完整行，去掉末尾的 CR 后再检查正文长度。
         if (!line.empty() && line.back() == '\r') {
             line.pop_back();
         }
@@ -1278,6 +1307,7 @@ std::vector<std::string> VIProtocol::poll() {
         if (!done && !timeout) {
             return replies;
         }
+        // 同一次轮询中若既已结束又到达截止时间，以结束为准。等待超时不会停止运行。
         replies.push_back(okLine(impl_->waiting->id, waitResult(status, !done)));
 
         impl_->waiting.reset();

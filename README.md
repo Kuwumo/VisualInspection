@@ -69,20 +69,21 @@ vi::core::VICore core;
 
 ### VICore 内部变量管理
 
-通过 `VIVariant::isProjectVariable()` 和 `isTaskVariable()` 查询变量来源。`taskId()` 返回所属任务的字符串 ID，非任务变量返回空字符串。`id()` 仍是变量自身的数字 ID。工程内的任务沿用工程中的任务 ID，独立任务未指定 ID 时自动生成运行时 ID。
+通过 `VIVariant::isProjectVariable()` 和 `isTaskVariable()` 查询变量来源。`taskId()` 返回所属任务的字符串 ID，非任务变量返回空字符串。`id()` 仍是变量自身的数字 ID。工程内的任务沿用工程中的任务 ID，独立任务默认生成 UUID v4。
 
 变量改名和赋值保留目标变量的归属。默认槽位、独立副本和数组子元素没有工程或任务归属。绑定时还会核对所属变量表，即使两个工程内的任务 ID 和变量 ID 相同，也不能跨工程绑定。
 
 `VIProjectRuntime::variables()` 管理工程共享变量，`VITask::variables()` 管理任务私有变量。每个作用域内名称非空且唯一，ID 从 1 开始递增。可以用 `find(id)` 或 `find(name)` 查询，找不到时返回 `nullptr`。`list()` 按创建顺序返回只读指针。
 
-[`.vipro` 工程文件](docs/VIProjectStorage.md) 从 v5 起保存节点配置和输入输出绑定，v6 增加节点输入默认值和旧布局标记。v7 增加工程 UUID、作者、创建和修改时间、备注，允许同名。v4～v6 工程只读打开，保存时升级至 v7。旧版程序无法读取升级后的文件。缺少工厂时可通过 `VICore::missingNodes()` 查询，节点定义及配置仍可保存。
+[`.vipro` 工程文件](docs/VIProjectStorage.md) 从 v5 起保存节点配置和输入输出绑定，v6 增加节点输入默认值和旧布局标记。v7 增加工程 UUID、作者、创建和修改时间、备注，允许同名。v8 将任务 UUID 和显示名分开，支持同名任务。v4～v7 工程只读打开，保存时升级至 v8。旧版程序无法读取升级后的文件。缺少工厂时可通过 `VICore::missingNodes()` 查询，节点定义及配置仍可保存。
 
 普通变量保存当前值。`create()` 第四个参数传 `true` 可创建临时变量：`setValue()` 修改运行值，`setInitialValue()` 修改下次打开工程时使用的初值。保存时工程必须空闲。
 
 ```cpp
-// 在 VICore 内部使用，project 是当前 VIProjectRuntime，任务与节点已创建。
+// 在 VICore 内部使用，project 是当前 VIProjectRuntime，创建任务后用返回的 UUID 访问任务。
 auto& shared = project.variables();
-auto& task = project.task("inspect");
+const auto taskId = project.createTask("inspect");
+auto& task = project.task(taskId);
 auto& count = shared.create("count", VITypeId::Int32, std::int32_t{0});
 auto& threshold = task.variables().create("threshold", VITypeId::Double, 0.8);
 task.bindOutput("check", 0, &count);

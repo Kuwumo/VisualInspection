@@ -7,6 +7,7 @@
 
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <ctime>
@@ -21,7 +22,7 @@
 #include <utility>
 
 namespace vi::core::detail {
-std::string newProjectUid() {
+std::string newUuid() {
     unsigned char bytes[16];
     sqlite3_randomness(sizeof bytes, bytes);
     bytes[6] = (bytes[6] & 15) | 0x40;
@@ -34,6 +35,17 @@ std::string newProjectUid() {
         uid += hex[bytes[i] & 15];
     }
     return uid;
+}
+
+bool validUid(const std::string& uid) {
+    if (uid.size() != 36 || uid[14] != '4' || std::string_view("89ab").find(uid[19]) == std::string_view::npos)
+        return false;
+    for (size_t i = 0; i < uid.size(); ++i) {
+        const bool dash = i == 8 || i == 13 || i == 18 || i == 23;
+        if (dash ? uid[i] != '-' : std::string_view("0123456789abcdef").find(uid[i]) == std::string_view::npos)
+            return false;
+    }
+    return true;
 }
 
 std::string utcNow() {
@@ -86,19 +98,9 @@ bool validTime(const std::string& value) {
            std::stoi(value.substr(17, 2)) < 60;
 }
 
-bool validUid(const std::string& uid) {
-    if (uid.size() != 36 || uid[14] != '4' || std::string_view("89ab").find(uid[19]) == std::string_view::npos)
-        return false;
-    for (size_t i = 0; i < uid.size(); ++i) {
-        const bool dash = i == 8 || i == 13 || i == 18 || i == 23;
-        if (dash ? uid[i] != '-' : std::string_view("0123456789abcdef").find(uid[i]) == std::string_view::npos)
-            return false;
-    }
-    return true;
-}
 
 constexpr int applicationId = 0x56495052; // VIPR
-constexpr int schemaVersion = 7;
+constexpr int schemaVersion = 8;
 constexpr int busyTimeoutMs = 2000;
 
 constexpr auto projectSchema = R"sql(
@@ -123,6 +125,7 @@ CREATE TABLE project_metadata (
 constexpr auto createSchema = R"sql(
 CREATE TABLE tasks (
     id         TEXT NOT NULL PRIMARY KEY CHECK (id <> ''),
+    name       TEXT NOT NULL CHECK (name <> ''),
     position   INTEGER NOT NULL UNIQUE
                CHECK (typeof(position) = 'integer' AND position > 0),
     selected   INTEGER NOT NULL DEFAULT 1 CHECK (selected IN (0, 1))
@@ -352,7 +355,7 @@ void ensureSchema(sqlite3* database, bool allowCreate) {
         if (!allowCreate) return;
         // Validate existing security fields before replacing even an overwrite target.
         VIProject existing;
-        readMetadata(database, existing, version < schemaVersion);
+        readMetadata(database, existing, version < 7);
         if (version == schemaVersion) return;
         if (version == 4) {
             execute(database, "ALTER TABLE task_nodes ADD COLUMN config TEXT NOT NULL DEFAULT '{}';"
@@ -362,6 +365,9 @@ void ensureSchema(sqlite3* database, bool allowCreate) {
             execute(database, "ALTER TABLE task_nodes ADD COLUMN input_defaults TEXT NOT NULL DEFAULT '[]';"
                               "ALTER TABLE task_nodes ADD COLUMN legacy_inputs INTEGER NOT NULL DEFAULT 0 CHECK(legacy_inputs IN (0,1));");
         }
+        // 旧行会在本事务的 writeContents 中由已转换的快照整体替换。
+        execute(database, "ALTER TABLE tasks ADD COLUMN name TEXT NOT NULL DEFAULT ''");
+        if (version >= 7) return;
         execute(database, "ALTER TABLE project RENAME TO legacy_project");
         execute(database, projectSchema);
         execute(database, "INSERT INTO project_metadata SELECT key,value FROM legacy_project "
@@ -370,7 +376,7 @@ void ensureSchema(sqlite3* database, bool allowCreate) {
     }
     if (!allowCreate || id != 0 || version != 0 ||
         scalar(database, "SELECT EXISTS(SELECT 1 FROM sqlite_master)") != 0) {
-        throw std::runtime_error("Expected a VIPR v4 through v7 project database");
+        throw std::runtime_error("Expected a VIPR v4 through v8 project database");
     }
     execute(database, projectSchema);
     execute(database, createSchema);
@@ -438,8 +444,8 @@ void validateSnapshot(const VIProjectSnapshot& snapshot) {
 
     std::unordered_set<std::string_view> taskIds;
     for (const auto& task : project.tasks) {
-        if (task.id.empty() || !taskIds.insert(task.id).second) {
-            throw std::runtime_error("Empty or duplicate task ID '" + task.id + "'");
+        if (!validUid(task.id) || task.name.empty() || !taskIds.insert(task.id).second) {
+            throw std::runtime_error("Empty task name or invalid/duplicate task UUID '" + task.id + "'");
         }
         std::unordered_set<std::string_view> nodeIds;
         for (const auto& node : task.nodes) {
@@ -488,7 +494,7 @@ void validateSnapshot(const VIProjectSnapshot& snapshot) {
 void readMetadata(sqlite3* database, VIProject& project, bool legacy) {
     auto& identity = project.identity;
     if (legacy) {
-        identity.uid = newProjectUid();
+        identity.uid = newUuid();
     } else {
         const auto record = prepare(database,
             "SELECT singleton,project_id,name,created_at,updated_at,author,remarks,"
@@ -535,8 +541,10 @@ void readMetadata(sqlite3* database, VIProject& project, bool legacy) {
     validateProjectName(project.name);
 }
 
-void readTasks(sqlite3* database, VIProject& project) {
-    const auto query = prepare(database, "SELECT id, position, selected FROM tasks ORDER BY position");
+void readTasks(sqlite3* database, VIProject& project, bool legacy) {
+    const auto query = prepare(database, legacy
+        ? "SELECT id, position, selected, id FROM tasks ORDER BY position"
+        : "SELECT id, position, selected, name FROM tasks ORDER BY position");
     auto* row = query.get();
     std::int64_t previous = 0;
     while (nextRow(row)) {
@@ -546,7 +554,7 @@ void readTasks(sqlite3* database, VIProject& project) {
             throw std::runtime_error("Invalid or duplicate position for task '" + id + "'");
         }
         previous = position;
-        project.tasks.push_back({std::move(id), readFlag(row, 2), {}});
+        project.tasks.push_back({std::move(id), readText(row, 3), readFlag(row, 2), {}});
     }
 }
 
@@ -674,10 +682,10 @@ void writeMetadata(sqlite3* database, const VIProject& project, bool replaceMeta
 
 void writeContents(sqlite3* database, const VIProjectSnapshot& snapshot) {
     execute(database, "DELETE FROM variables; DELETE FROM task_nodes; DELETE FROM tasks;");
-    const auto tasks = prepare(database, "INSERT INTO tasks(id, position, selected) VALUES(?, ?, ?)");
+    const auto tasks = prepare(database, "INSERT INTO tasks(id, name, position, selected) VALUES(?, ?, ?, ?)");
     std::int64_t position = 0;
     for (const auto& task : snapshot.project.tasks) {
-        writeRow(tasks, task.id, ++position, task.selected);
+        writeRow(tasks, task.id, task.name, ++position, task.selected);
     }
     const auto nodes = prepare(database,
         "INSERT INTO task_nodes(task_id,id,position,name,type_key,config,bindings,input_defaults,legacy_inputs)"
@@ -725,10 +733,25 @@ VIProjectSnapshot readProject(const std::filesystem::path& path) {
     execute(database.get(), "BEGIN");
     ensureSchema(database.get(), false);
     VIProjectSnapshot snapshot;
-    readMetadata(database.get(), snapshot.project, scalar(database.get(), "PRAGMA user_version") < schemaVersion);
-    readTasks(database.get(), snapshot.project);
+    const auto version = scalar(database.get(), "PRAGMA user_version");
+    readMetadata(database.get(), snapshot.project, version < 7);
+    readTasks(database.get(), snapshot.project, version < 8);
     readVariables(database.get(), snapshot);
     readNodes(database.get(), snapshot.project);
+    if (version < 8) {
+        // 节点已按旧键挂到任务上。保留旧键作为显示名，并同步转换独立存放的任务变量。
+        std::unordered_map<std::string, std::string> ids;
+        for (auto& task : snapshot.project.tasks) {
+            if (!ids.emplace(task.id, newUuid()).second) throw std::runtime_error("Duplicate legacy task ID");
+            task.id = ids.at(task.id);
+        }
+        for (auto& variable : snapshot.variables) {
+            if (!variable.taskId.empty()) variable.taskId = ids.at(variable.taskId);
+        }
+        // 与运行时收集变量的顺序一致，避免只因 ID 更新就把工程标记为已编辑。
+        std::stable_sort(snapshot.variables.begin(), snapshot.variables.end(),
+            [](const auto& a, const auto& b) { return a.taskId < b.taskId; });
+    }
     validateSnapshot(snapshot);
     checkForeignKeys(database.get());
     execute(database.get(), "COMMIT");
@@ -753,7 +776,7 @@ void writeProject(const std::filesystem::path& path, const VIProjectSnapshot& sn
         saved.identity.updatedAt != snapshot.project.identity.updatedAt)
         throw std::runtime_error("Invalid saved project record");
     checkForeignKeys(database.get());
-    execute(database.get(), "PRAGMA user_version = 7");
+    execute(database.get(), "PRAGMA user_version = 8");
     execute(database.get(), "COMMIT");
 }
 }

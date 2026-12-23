@@ -66,13 +66,13 @@ int main() try {
         check(contains(call(protocol, R"({"v":1,"id":"a","cmd":"node.types","params":{}})"), "probe"), "catalog");
         check(!probe(), "catalog must not load plugin");
         auto id = core.createProject("demo");
-        core.createTask(id, "t");
-        check(contains(call(protocol, R"({"v":1,"id":"b","cmd":"node.create","params":{"projectId":"1","taskId":"t","nodeId":"a","typeKey":"probe","name":"one"}})"), "\"ok\":true"), "protocol create");
+        const auto taskId = core.createTask(id, "t");
+        check(contains(call(protocol, R"({"v":1,"id":"b","cmd":"node.create","params":{"projectId":"1","taskId":")" + taskId + R"(","nodeId":"a","typeKey":"probe","name":"one"}})"), "\"ok\":true"), "protocol create");
         auto counts = reinterpret_cast<int(*)(int)>(GetProcAddress(probe(), "counts"));
         check(counts && counts(0) == 1, "first instance");
-        core.createNode(id, "t", "b", "probe", "two");
+        core.createNode(id, taskId, "b", "probe", "two");
         check(counts(0) == 2, "independent instances");
-        check(contains(call(protocol, R"({"v":1,"id":"c","cmd":"task.run","params":{"projectId":"1","taskId":"t","mode":"once"}})"), "runId"), "run");
+        check(contains(call(protocol, R"({"v":1,"id":"c","cmd":"task.run","params":{"projectId":"1","taskId":")" + taskId + R"(","mode":"once"}})"), "runId"), "run");
         waitReply(protocol, R"({"v":1,"id":"d","cmd":"run.wait","params":{"runId":"1","timeoutMs":3000}})");
         check(counts(1) == 2, "executed both");
         core.saveProjectAs(id, project, false);
@@ -84,7 +84,8 @@ int main() try {
         VICore core;
         core.loadToolbox(fixture(work, std::string(mapping) + "UPDATE nodes SET library='Tests/VIPluginThrow.dll' WHERE type_key='other'"));
         auto id = core.openProject(project);
-        check(probe() && core.missingNodes(id, "t").empty() && !GetModuleHandleW(L"VIPluginThrow.dll"), "lazy restore");
+        const auto taskId = core.listTasks(id).at(0).taskId;
+        check(probe() && core.missingNodes(id, taskId).empty() && !GetModuleHandleW(L"VIPluginThrow.dll"), "lazy restore");
     }
     for (auto item : {std::pair{"Absent", "GetFileAttributesW"}, {"Old","version"}, {"Missing","createNode"},
                       {"Throw","null"}, {"Probe","Disabled"}}) {
@@ -95,12 +96,13 @@ int main() try {
             ".dll',enabled=" + (disabled ? "0" : "1") + " WHERE type_key='probe'"));
         check(core.nodeTypes().empty() == disabled, "enabled filter");
         auto id = core.openProject(project);
-        check(core.missingNodes(id, "t").size() == 2, "missing placeholders");
-        expect("MISSING_FACTORY", [&] { core.runTask(id, "t", false); }, item.second);
+        const auto taskId = core.listTasks(id).at(0).taskId;
+        check(core.missingNodes(id, taskId).size() == 2, "missing placeholders");
+        expect("MISSING_FACTORY", [&] { core.runTask(id, taskId, false); }, item.second);
         expect(throwing ? "NODE_ERROR" : "MISSING_FACTORY", [&] {
-            core.createNode(id, "t", "bad", "probe", "bad");
+            core.createNode(id, taskId, "bad", "probe", "bad");
         }, item.second);
-        check(core.listNodes(id, "t").size() == 2 && !probe(), "no partial node or disabled load");
+        check(core.listNodes(id, taskId).size() == 2 && !probe(), "no partial node or disabled load");
         check(!GetModuleHandleW(L"VIPluginOld.dll") && !GetModuleHandleW(L"VIPluginMissing.dll"), "invalid DLL released");
     }
     std::filesystem::remove_all(work);

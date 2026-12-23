@@ -63,14 +63,14 @@ void multipleFiles() {
     manager.createProject("A");
     auto first = manager.currentProjectId();
     manager.saveProject(a.path);
-    manager.requireProject().createTask("unsaved");
+    const auto unsavedId = manager.requireProject().createTask("unsaved");
     manager.createProject("B");
     auto second = manager.currentProjectId();
     manager.saveProject(b.path);
     check(manager.currentPath() == b.path && !manager.hasUnsavedChanges(), "Independent file state");
     manager.openProject(a.directory / "." / "inspection.vipro");
     check(manager.currentProjectId() == first && manager.currentPath() == a.path &&
-          manager.hasUnsavedChanges() && manager.requireProject().task("unsaved").nodeCount() == 0 &&
+          manager.hasUnsavedChanges() && manager.requireProject().task(unsavedId).nodeCount() == 0 &&
           manager.projectIds().size() == 2, "Reopening an open file preserves its working copy");
     bool rejected = false;
     try {
@@ -90,7 +90,7 @@ void multipleFiles() {
     manager.closeProject();
     manager.closeProject();
     manager.openProject(a.path);
-    check(manager.currentProject()->tasks.at(0).id == "unsaved", "Save targeted current file");
+    check(manager.currentProject()->tasks.at(0).id == unsavedId && manager.currentProject()->tasks.at(0).name == "unsaved", "Save targeted current file");
 }
 
 void identityAndMigration() {
@@ -113,7 +113,7 @@ void identityAndMigration() {
     sql(a.path, "INSERT INTO project_metadata VALUES('name','legacy'),('author','张三'),"
                 "('remarks','one'||char(10)||'two'),('description',X'00FF');"
                 "DROP TABLE project; ALTER TABLE project_metadata RENAME TO project;"
-                "PRAGMA user_version=6; CREATE TRIGGER stop BEFORE INSERT ON tasks "
+                "ALTER TABLE tasks DROP COLUMN name; PRAGMA user_version=6; CREATE TRIGGER stop BEFORE INSERT ON tasks "
                 "BEGIN SELECT RAISE(ABORT,'rollback'); END;");
     manager.openProject(a.path);
     const auto candidate = manager.currentProject()->identity;
@@ -128,7 +128,7 @@ void identityAndMigration() {
     manager.closeProject();
     manager.openProject(a.path);
     check(manager.currentProject()->identity.uid == candidate.uid, "Stable migrated identity");
-    sql(a.path, "SELECT user_version=7 FROM pragma_user_version;"
+    sql(a.path, "SELECT user_version=8 FROM pragma_user_version;"
                 "SELECT author='张三' AND remarks='one'||char(10)||'two' AND created_at IS NULL "
                 "AND updated_at IS NOT NULL AND password_hash IS NULL AND permissions IS NULL FROM project;"
                 "SELECT count(*)=1 FROM project_metadata WHERE key='description' AND value=X'00FF';");
@@ -159,7 +159,7 @@ void metadata() {
     reject([&] { project.removeMetadata("name"); });
     manager.saveProject(source.path);
     sql(source.path,
-        "SELECT user_version=7 FROM pragma_user_version;"
+        "SELECT user_version=8 FROM pragma_user_version;"
         "SELECT application_id=0x56495052 FROM pragma_application_id;"
         "SELECT count(*)=4 FROM sqlite_master WHERE type='table' AND "
         "name IN ('project','tasks','task_nodes','variables');"
@@ -183,35 +183,67 @@ void metadata() {
         "SELECT count(*)=1 FROM project_metadata WHERE key='unknown' AND value=X'00FF';");
 }
 
+void migrateTaskIds() {
+    TestFile file;
+    VIProjectManager manager;
+    manager.createProject("legacy");
+    auto& project = manager.requireProject();
+    const auto old = project.createTask("inspect");
+    project.task(old).variables().create("local", VITypeId::Bool);
+    manager.saveProject(file.path);
+    const auto uid = manager.currentProject()->identity.uid;
+    manager.closeProject();
+    sql(file.path, "PRAGMA foreign_keys=OFF; ALTER TABLE tasks DROP COLUMN name;"
+                   "UPDATE tasks SET id='inspect'; UPDATE variables SET task_id='inspect';"
+                   "INSERT INTO task_nodes(task_id,id,position,type_key) VALUES('inspect','n',1,'probe');"
+                   "PRAGMA user_version=7;");
+    manager.openProject(file.path);
+    const auto task = manager.currentProject()->tasks.at(0);
+    check(task.name == "inspect" && task.id.size() == 36 && task.id[14] == '4' &&
+          task.nodes.at(0).id == "n" && manager.currentProject()->identity.uid == uid, "v7 identity migration");
+    check(manager.requireProject().task(task.id).variables().find("local")->taskId() == task.id, "v7 owner");
+    sql(file.path, "SELECT user_version=7 FROM pragma_user_version;");
+    manager.saveProject();
+    manager.closeProject();
+    manager.openProject(file.path);
+    check(manager.currentProject()->tasks.at(0).id == task.id && manager.currentProject()->identity.uid == uid,
+          "Stable IDs after migration");
+    manager.closeProject();
+    sql(file.path, "SELECT user_version=8 FROM pragma_user_version;"
+                   "PRAGMA foreign_keys=OFF; UPDATE tasks SET id='inspect';"
+                   "UPDATE variables SET task_id='inspect'; UPDATE task_nodes SET task_id='inspect';");
+    reject([&] { manager.openProject(file.path); });
+}
+
 void roundTrip() {
     TestFile file;
     VIProjectManager manager;
     manager.createProject("New");
     auto& project = manager.requireProject();
-    project.createTask("a");
-    project.createTask("z");
-    project.moveTask("z", 0);
-    project.setTaskSelected("a", false);
-    project.task("z").variables().create("local", VITypeId::Bool);
+    const auto aId = project.createTask("a");
+    const auto zId = project.createTask("a");
+    project.moveTask(zId, 0);
+    project.setTaskSelected(aId, false);
+    project.task(zId).variables().create("local", VITypeId::Bool);
     manager.saveProject(file.path);
     manager.closeProject();
     manager.openProject(file.path);
     const auto& tasks = manager.currentProject()->tasks;
-    check(tasks.size() == 2 && tasks[0].id == "z" && tasks[0].selected &&
-          tasks[1].id == "a" && !tasks[1].selected, "Order and selection after reopen");
-    auto& restored = manager.requireProject().task("z");
+    check(tasks.size() == 2 && tasks[0].name == "a" && tasks[1].name == "a" && tasks[0].id == zId && tasks[0].selected &&
+          tasks[1].id == aId && !tasks[1].selected, "Order and selection after reopen");
+    auto& restored = manager.requireProject().task(zId);
     auto* local = restored.variables().find("local");
-    check(local && local->isTaskVariable() && local->taskId() == "z", "Task ownership after reopen");
-    manager.requireProject().setTaskSelected("z", true);
+    check(local && local->isTaskVariable() && local->taskId() == zId, "Task ownership after reopen");
+    manager.requireProject().setTaskSelected(zId, true);
     check(!manager.hasUnsavedChanges(), "Same selection must preserve clean state");
-    manager.requireProject().setTaskSelected("a", true);
+    manager.requireProject().setTaskSelected(aId, true);
     check(manager.hasUnsavedChanges(), "Selection change must mark project dirty");
-    manager.requireProject().removeTask("z");
+    manager.requireProject().removeTask(zId);
     manager.saveProject();
     manager.closeProject();
     manager.openProject(file.path);
     const auto& remaining = manager.currentProject()->tasks;
-    check(remaining.size() == 1 && remaining[0].id == "a" && remaining[0].selected,
+    check(remaining.size() == 1 && remaining[0].id == aId && remaining[0].selected,
           "Persist selection and removal");
     sql(file.path, "SELECT count(*)=0 FROM variables;");
 }
@@ -221,9 +253,9 @@ void variables() {
     VIProjectManager manager;
     manager.createProject("Variables");
     auto& project = manager.requireProject();
-    project.createTask("a");
+    const auto aId = project.createTask("a");
     auto& shared = project.variables();
-    auto& local = project.task("a").variables();
+    auto& local = project.task(aId).variables();
     shared.create("same", VITypeId::UInt64, UINT64_MAX);
     local.create("same", VITypeId::Bool, true, true);
     reject([&] { local.create("same", VITypeId::Int8); });
@@ -245,16 +277,16 @@ void variables() {
     sql(file.path,
         "SELECT count(*)=1 FROM variables WHERE is_project=1 AND is_task=0 AND task_id IS NULL "
         "AND id='1' AND typeof(value)='text' AND value='18446744073709551615';"
-        "SELECT count(*)=1 FROM variables WHERE is_project=0 AND is_task=1 AND task_id='a' "
+        "SELECT count(*)=1 FROM variables WHERE is_project=0 AND is_task=1 AND task_id IS NOT NULL "
         "AND is_temporary=1 AND id='1' AND value=1;"
         "SELECT count(*)=1 FROM variables WHERE name='real' AND typeof(value)='real';"
         "SELECT count(*)=1 FROM variables WHERE name='unknown' AND value IS NULL;");
-    reject([&] { sql(file.path, "UPDATE variables SET is_project=1 WHERE task_id='a';"); });
-    reject([&] { sql(file.path, "UPDATE variables SET is_task=0 WHERE task_id='a';"); });
+    reject([&] { sql(file.path, "UPDATE variables SET is_project=1 WHERE task_id IS NOT NULL;"); });
+    reject([&] { sql(file.path, "UPDATE variables SET is_task=0 WHERE task_id IS NOT NULL;"); });
     manager.closeProject();
     manager.openProject(file.path);
     auto& vars = manager.requireProject().variables();
-    auto& taskVars = manager.requireProject().task("a").variables();
+    auto& taskVars = manager.requireProject().task(aId).variables();
     check(!manager.hasUnsavedChanges() && !vars.find(2) && vars.find("text")->id() == 3 &&
           static_cast<VIStringVariant&>(*vars.find(3)).value() == std::string_view("a\0b", 3) &&
           static_cast<VIEnumVariant&>(*vars.find("enum")).selectedIndex() == 1 &&
@@ -269,12 +301,12 @@ void variables() {
     sql(file.path, "UPDATE variables SET id='18446744073709551615' WHERE name='next';");
     manager.openProject(file.path);
     auto& reopened = manager.requireProject();
-    check(!static_cast<VIBasicVariant<bool>&>(*reopened.task("a").variables().find(1)).value,
+    check(!static_cast<VIBasicVariant<bool>&>(*reopened.task(aId).variables().find(1)).value,
           "Restore edited initial value");
     reject([&] { reopened.variables().create("overflow", VITypeId::Bool); });
     sql(file.path, "PRAGMA foreign_keys=ON;"
-                   "INSERT INTO task_nodes(task_id,id,position,type_key) VALUES('a','n',1,'test');"
-                   "DELETE FROM tasks WHERE id='a';"
+                   "INSERT INTO task_nodes(task_id,id,position,type_key) SELECT id,'n',1,'test' FROM tasks;"
+                   "DELETE FROM tasks;"
                    "SELECT count(*)=0 FROM task_nodes;"
                    "SELECT count(*)=0 FROM variables WHERE is_task=1;"
                    "SELECT count(*)=8 FROM variables WHERE is_project=1;");
@@ -348,8 +380,8 @@ void runtimeWrites() {
     VIProjectManager manager;
     manager.createProject("Inspection");
     auto& project = manager.requireProject();
-    project.createTask("inspect");
-    auto& task = project.task("inspect");
+    const auto inspectId = project.createTask("inspect");
+    auto& task = project.task(inspectId);
     VINodeArgs args;
     args.id = "writer";
     args.userContext = &manager;
@@ -377,6 +409,7 @@ int main() {
     try {
         identityAndMigration();
         metadata();
+        migrateTaskIds();
         roundTrip();
         variables();
         invalidFilesAndRollback();

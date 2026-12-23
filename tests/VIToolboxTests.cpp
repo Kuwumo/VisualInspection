@@ -76,10 +76,10 @@ int main() try {
     check(groups.size() == 1 && groups[0].types.size() == 1 &&
           groups[0].types[0].inputs.at(0).slot == 0, "intersection and ordering");
     auto id = core.createProject("demo");
-    core.createTask(id, "task");
+    const auto taskId = core.createTask(id, "task");
     for (auto key : {"other", "extra"})
-        expect("MISSING_FACTORY", [&] { core.createNode(id, "task", "n", key, "test"); });
-    core.createNode(id, "task", "n", "probe", "test");
+        expect("MISSING_FACTORY", [&] { core.createNode(id, taskId, "n", key, "test"); });
+    core.createNode(id, taskId, "n", "probe", "test");
     for (auto type : {VITypeId::Char, VITypeId::Custom})
         expect("INVALID_PARAMS", [&] { core.createVariable(id, {}, "v", type, {}, false); });
     auto project = work / "demo.vipro";
@@ -89,7 +89,7 @@ int main() try {
     reopened.loadSoftwareConfig(DEFAULT_SOFTWARE_CONFIG);
     check(reopened.variableTypes().size() == 17 && reopened.nodeTypes().at(0).types.at(0).typeKey == "System.Text", "default toolbox");
     auto restored = reopened.openProject(project);
-    expect("MISSING_FACTORY", [&] { reopened.runTask(restored, "task", false); });
+    expect("MISSING_FACTORY", [&] { reopened.runTask(restored, taskId, false); });
     reopened.saveProject(restored);
     std::filesystem::remove_all(work);
     return 0;

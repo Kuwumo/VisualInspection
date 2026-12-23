@@ -161,6 +161,8 @@ VIVariableManager::Value scalarDefault(VITypeId type, const json::Json& value) {
     }
 }
 
+// 把节点的一组端口从 JSON 转成按槽号排序的视图。
+// 槽号可以不连续，调用方应按 slot 匹配。
 std::vector<VISlotView> readSlots(const std::string& text, const VISoftwareConfig& config, bool input) {
     auto list = json::parse(text);
     require(list.is_array() && list.size() <= 256, "Expected slot array");
@@ -179,6 +181,7 @@ std::vector<VISlotView> readSlots(const std::string& text, const VISoftwareConfi
             require(type != "Unknown" && std::any_of(config.variables.begin(), config.variables.end(),
                     [&](const auto& v) { return type == v.type; }), "Invalid slot type: " + type);
         };
+        // 多类型端口列出允许绑定的类型，单类型端口直接声明 type。
         if (item.contains("acceptedTypes")) {
             view.acceptedTypes = item.at("acceptedTypes").get<std::vector<std::string>>();
             std::set<std::string> unique;
@@ -195,6 +198,7 @@ std::vector<VISlotView> readSlots(const std::string& text, const VISoftwareConfi
             view.role = item.at("role").get<std::string>();
             require(view.role == "data" || view.role == "option", "Invalid input role");
         }
+        // 工具箱只保存默认值本身，创建运行时值时要从端口定义补上类型，因此这里要求类型唯一。
         if (item.contains("defaultValue")) {
             require(!view.type.empty(), "Toolbox default needs a single type");
             const auto& value = item.at("defaultValue");
@@ -208,11 +212,13 @@ std::vector<VISlotView> readSlots(const std::string& text, const VISoftwareConfi
     return slots;
 }
 
+// 分两次读取以保留空分组，并让节点通过组 ID 定位到已排好序的分组。
 void readGroups(sqlite3* db, VISoftwareConfig& config, bool v2) {
     auto& box = config.toolbox;
     std::set<std::filesystem::path, PluginPathLess> libraries;
     std::map<std::string, std::size_t> index;
     std::set<std::string> names, keys;
+    // index 记录组在向量中的下标。position 只决定顺序，无须连续。
     Rows groups(db, "SELECT id,name,position FROM node_groups ORDER BY position");
     sqlite3_int64 last = 0;
     while (groups.next()) {
@@ -226,6 +232,7 @@ void readGroups(sqlite3* db, VISoftwareConfig& config, bool v2) {
     if (v2) query += ",n.library,n.enabled,n.version";
     query += " FROM nodes n LEFT JOIN node_groups g ON g.id=n.group_id COLLATE BINARY ORDER BY g.position,n.position";
     Rows nodes(db, query.c_str());
+    // 各组独立检查节点位置递增，不同组可以使用相同的位置编号。
     std::vector<sqlite3_int64> positions(box.groups.size());
     while (nodes.next()) {
         auto key = nodes.text(0), group = nodes.text(1);
@@ -234,12 +241,14 @@ void readGroups(sqlite3* db, VISoftwareConfig& config, bool v2) {
         require(nodes.integer(3) > positions[i], "Invalid node position: " + key);
         positions[i] = nodes.integer(3);
         try {
+            // 旧版没有插件列，沿用 Source 的默认值，由宿主提供工厂。
             auto& source = box.sources[key];
             if (v2) {
                 const auto enabled = nodes.integer(7);
                 require(enabled == 0 || enabled == 1, "Invalid enabled flag");
                 source = {nodes.optionalText(6), enabled == 1, nodes.optionalText(8)};
                 if (!source.library.empty()) {
+                    // 此处校验路径格式及重复声明，实际加载和 API 版本检查留给插件管理器。
                     auto path = pluginPath(source.library);
                     require(libraries.insert(path).second, "Duplicate library: " + source.library);
                 }
@@ -253,6 +262,8 @@ void readGroups(sqlite3* db, VISoftwareConfig& config, bool v2) {
 }
 }
 
+// 实例默认值携带 type 和 value。
+// 先核对软件支持的类型和端口约束，再构造运行时值。
 std::unique_ptr<VIVariant> VISoftwareConfig::inputDefault(const std::string& key, unsigned slot,
                                                    const std::string& typedJson, bool legacy) const {
     auto item = json::parse(typedJson);
@@ -268,6 +279,7 @@ bool VISoftwareConfig::accepts(const std::string& key, bool input, std::size_t s
     const auto* node = toolbox.find(key);
     const auto* variable = find(type);
     if (!node || !variable) return false;
+    // 旧版文本节点把末尾六个输入当作数据。读取旧工程时不能套用新布局的选项类型限制。
     if (legacy && key == "System.Text" && input && slot >= 250 && slot <= 255)
         return type >= VITypeId::Int8 && type <= VITypeId::String;
     const auto& slots = input ? node->inputs : node->outputs;

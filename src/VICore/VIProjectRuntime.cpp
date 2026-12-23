@@ -159,12 +159,12 @@ void VIProjectRuntime::removeMetadata(const std::string& key) {
     }
 }
 
-void VIProjectRuntime::createTask(std::string id) {
+std::string VIProjectRuntime::createTask(std::string name) {
     auto& records = data_.tasks;
-    if (id.empty() || tasks_.count(id)) {
-        throw std::invalid_argument("Expected a nonempty, unique task ID");
-    }
-    records.push_back({id});
+    if (name.empty()) throw std::invalid_argument("Empty task name");
+    auto id = detail::newUuid();
+    while (tasks_.count(id)) id = detail::newUuid();
+    records.push_back({id, std::move(name)});
     try {
         tasks_.try_emplace(id, id).first->second.projectVariables_ = &variables_;
         tasks_.at(id).setLogger(logger_);
@@ -175,6 +175,7 @@ void VIProjectRuntime::createTask(std::string id) {
         throw;
     }
     dirty_ = true;
+    return id;
 }
 
 void VIProjectRuntime::removeTask(std::string_view id) {

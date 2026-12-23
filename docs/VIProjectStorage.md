@@ -1,6 +1,6 @@
 # .vipro 工程存储表设计
 
-**SQLite · 格式版本 v7 · [SW-001 工程存储](features/SW-001-工程存储.md) · [SW-004 节点配置与绑定](features/SW-004-系统工具-文本工具.md)**
+**SQLite · 格式版本 v8 · [SW-001 工程存储](features/SW-001-工程存储.md) · [SW-004 节点配置与绑定](features/SW-004-系统工具-文本工具.md)**
 
 每个文件包含一条工程记录。打开和提交前校验行数、UUID v4 以及 UTC 时间。详见 [SW-001](features/SW-001-工程存储.md)。
 
@@ -20,7 +20,7 @@
 
 | 问题 | 设计决定 | 对使用的影响 |
 | --- | --- | --- |
-| 任务是否需要独立显示名？ | 沿用现有任务 ID，暂不增加 `name`。 | 若希望用户改名时保留固定 ID，可在 `tasks` 增加 `name`。 |
+| 任务是否需要独立显示名？ | `name` 允许重复，`id` 为持久 UUID v4。 | 节点和任务变量始终通过 UUID 关联。 |
 | 如何确定要创建哪种节点？ | 新增必填的 `type_key`，由宿主按稳定类型标识查找节点工厂。 | 同一种节点可创建多次，也可改显示名。需要宿主提供类型与创建、销毁函数的映射。 |
 | 临时变量重开后是否保留？ | 保存定义和配置初值，重开时从初值开始。普通变量恢复上次保存时的值。 | 工程和任务都可定义临时变量，运行中间值不会覆盖初值。 |
 | 重新打开后要恢复到什么程度？ | 恢复工程基础信息、任务、节点定义、变量、配置和绑定。 | 先恢复变量，再按作用域和 ID 恢复绑定，最后初始化节点。 |
@@ -43,11 +43,14 @@
 
 ### 2.2 任务表 `tasks`
 
-每个 [VIProjectTask](../src/VICore/VIProject.h) 保存一行。`id` 和 `selected` 来自任务本身，`position` 来自工程中的任务列表。
+打开 v4～v7 文件时，原任务键用作显示名，系统在内存中为各任务分配 UUID，并同步更新变量归属。首次保存后 UUID 固定。未保存就重新打开旧文件会重新分配 UUID。
+
+每个 [VIProjectTask](../src/VICore/VIProject.h) 保存一行。`id`、`name` 和 `selected` 来自任务本身，`position` 来自工程中的任务列表。
 
 | 一级字段 | SQLite 存储类型 | 来源与含义 | 约束 | 示例 |
 | --- | --- | --- | --- | --- |
-| `id` | TEXT | `VIProjectTask::id`，供节点和任务变量引用 | 主键，非空串 | `'inspect'` |
+| `id` | TEXT | `VIProjectTask::id`，供节点和任务变量引用 | 主键，小写 UUID v4 | `'83b139ba-8636-4260-93d5-108dcf10a412'` |
+| `name` | TEXT | 任务显示名 | 非空，可重复 | `'inspect'` |
 | `position` | INTEGER | `VIProject::tasks` 中的排列序号，从 1 开始 | 正整数，文件内唯一 | `1` |
 | `selected` | INTEGER | `VIProjectTask::selected`，1 参与执行，0 跳过 | 仅允许 0 或 1，默认 1 | `1` |
 
@@ -57,7 +60,7 @@
 
 | 一级字段 | SQLite 存储类型 | 来源与含义 | 约束 | 示例 |
 | --- | --- | --- | --- | --- |
-| `task_id` | TEXT | 所属任务的 `tasks.id` | 外键，联合主键第 1 列 | `'inspect'` |
+| `task_id` | TEXT | 所属任务的 `tasks.id` | 外键，联合主键第 1 列 | `'83b139ba-8636-4260-93d5-108dcf10a412'` |
 | `id` | TEXT | `VINodeArgs::id`，节点实例 ID | 非空串，联合主键第 2 列 | `'check'` |
 | `position` | INTEGER | 任务内节点的执行序号，从 1 开始 | 正整数，同一任务内唯一 | `2` |
 | `name` | TEXT | `VINodeArgs::name`，界面显示名 | 默认 `''`，允许重名 | `'阈值检测'` |
@@ -77,7 +80,7 @@
 | --- | --- | --- | --- | --- |
 | `is_project` | INTEGER | `isProjectVariable()`，是否为工程变量 | 0 否，1 是 | `0` |
 | `is_task` | INTEGER | `isTaskVariable()`，是否为任务变量 | 0 否，1 是 | `1` |
-| `task_id` | TEXT，可空 | `taskId()`，所属任务 ID | 工程变量必须为 `NULL`；任务变量必须引用 `tasks.id` | `'inspect'` |
+| `task_id` | TEXT，可空 | `taskId()`，所属任务 ID | 工程变量必须为 `NULL`；任务变量必须引用 `tasks.id` | `'83b139ba-8636-4260-93d5-108dcf10a412'` |
 | `id` | TEXT | `id()`，变量的数字 ID | 正整数的规范十进制串，作用域内唯一 | `'1'` |
 | `name` | TEXT | `name()`，变量名称 | 非空串，作用域内唯一 | `'threshold'` |
 | `category` | INTEGER | `category()`，类型类别 | 1 为基础类型，2 为复杂类型，必须与 `type_id` 匹配 | `1` |
@@ -139,6 +142,7 @@ CREATE TABLE project_metadata (
 
 CREATE TABLE tasks (
     id         TEXT NOT NULL PRIMARY KEY CHECK (id <> ''),
+    name       TEXT NOT NULL CHECK (name <> ''),
     position   INTEGER NOT NULL UNIQUE
                CHECK (typeof(position) = 'integer' AND position > 0),
     selected   INTEGER NOT NULL DEFAULT 1 CHECK (selected IN (0, 1))
@@ -200,7 +204,7 @@ CREATE INDEX variables_task ON variables (task_id);
 INSERT INTO project (project_id,name,created_at,updated_at)
 VALUES ('63d3f86b-00fd-4d00-b39f-07ca7c454bed','瓶盖检测','2026-12-21T08:30:00.000Z','2026-12-21T08:30:00.000Z');
 PRAGMA application_id = 0x56495052;
-PRAGMA user_version = 7;
+PRAGMA user_version = 8;
 COMMIT;
 ```
 
@@ -214,22 +218,22 @@ SQL 检查归属、类别及值的存储类型。应用还需检查各整数的�
 BEGIN IMMEDIATE;
 INSERT INTO project_metadata (key, value) VALUES ('description', '检测瓶盖是否缺失');
 
-INSERT INTO tasks (id, position, selected) VALUES
-    ('inspect', 1, 1),
-    ('debug',   2, 0);
+INSERT INTO tasks (id, name, position, selected) VALUES
+    ('83b139ba-8636-4260-93d5-108dcf10a412', 'inspect', 1, 1),
+    ('6d33b457-ea44-42a9-a2a8-c77c0a7a355e', 'debug', 2, 0);
 
 INSERT INTO task_nodes (task_id, id, position, name, type_key) VALUES
-    ('inspect', 'camera', 1, '采集图像', 'camera.capture'),
-    ('inspect', 'check',  2, '阈值检测', 'image.threshold'),
-    ('debug',   'camera', 1, '调试采集', 'camera.capture');
+    ('83b139ba-8636-4260-93d5-108dcf10a412', 'camera', 1, '采集图像', 'camera.capture'),
+    ('83b139ba-8636-4260-93d5-108dcf10a412', 'check',  2, '阈值检测', 'image.threshold'),
+    ('6d33b457-ea44-42a9-a2a8-c77c0a7a355e',   'camera', 1, '调试采集', 'camera.capture');
 
 INSERT INTO variables
     (is_project, is_task, task_id, id, name, category, type_id, is_temporary, value)
 VALUES
     (1, 0, NULL,      '1', 'count',     1,   5, 0, 10),
-    (0, 1, 'inspect', '1', 'threshold', 1,   5, 0, 128),
-    (0, 1, 'inspect', '2', 'matched',   1,  11, 1, 0),
-    (0, 1, 'inspect', '3', 'region',    2, 101, 0, X'01000200');
+    (0, 1, '83b139ba-8636-4260-93d5-108dcf10a412', '1', 'threshold', 1,   5, 0, 128),
+    (0, 1, '83b139ba-8636-4260-93d5-108dcf10a412', '2', 'matched',   1,  11, 1, 0),
+    (0, 1, '83b139ba-8636-4260-93d5-108dcf10a412', '3', 'region',    2, 101, 0, X'01000200');
 COMMIT;
 
 SELECT project_id,name,author,created_at,updated_at,remarks FROM project;
@@ -254,7 +258,7 @@ ORDER BY t.position, n.position;
 
 ## 5. 工程读写
 
-**文件校验。** 检查 `application_id = 0x56495052`（VIPR）和版本 4～7。只读打开 v4 时按空配置和空绑定恢复。v5 继续读取已有配置和绑定。两者都没有实例默认值。旧文本节点已使用 250～255 号输入时保留旧布局。首次保存时在写事务内补齐缺少的列并升级至 v7。需要兼容旧程序时应先另存副本。
+**文件校验。** 检查 `application_id = 0x56495052`（VIPR）和版本 4～8。只读打开 v4 时按空配置和空绑定恢复。v5 继续读取已有配置和绑定。两者都没有实例默认值。旧文本节点已使用 250～255 号输入时保留旧布局。首次保存时在写事务内补齐缺少的列并升级至 v8。需要兼容旧程序时应先另存副本。
 
 **修改标记。** 工程基础信息、变量定义、普通变量的值（含运行写入）或临时变量的配置初值变化时，标记工程已修改。仅临时变量的运行值变化时，不标记。
 

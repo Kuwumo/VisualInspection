@@ -3,6 +3,7 @@
 
 #include "VITask.h"
 #include "VIProject.h"
+#include "VIProjectStorage.h"
 #include "VISoftwareConfig.h"
 #include "VIBase/VIJson.h"
 
@@ -19,11 +20,6 @@
 
 namespace vi::core {
 namespace {
-std::string standaloneTaskId() {
-    static std::atomic<std::uint64_t> next{1};
-    return "standalone-" + std::to_string(next.fetch_add(1, std::memory_order_relaxed));
-}
-
 template <std::size_t Count>
 struct Slots {
     std::array<VIUnknownVariant, Count> defaults;
@@ -82,11 +78,14 @@ struct TaskNode {
         node->setInputs(effective);
     }
 
+    // 先生成整套备用值，再由 applyDefaults 替换。
+    // 任一槽位解析失败时不会只更新部分默认值。
     Defaults makeDefaults(const VIProjectNode& record) const {
         Defaults values;
         if (!software) return values;
         const auto* definition = software->toolbox.find(record.typeKey);
         const bool legacy = record.usesLegacyInputs();
+        // 旧布局跳过工具箱默认值，避免把新版本的选项作为待输出的数据。实例显式设置的值仍单独处理。
         if (definition && !legacy) {
             for (const auto& input : definition->inputs) {
                 if (input.defaultJson.empty() || record.inputDefaults.count(input.slot)) continue;
@@ -207,7 +206,7 @@ struct VITask::Impl {
 
 };
 
-VITask::VITask() : VITask(standaloneTaskId()) {}
+VITask::VITask() : VITask(detail::newUuid()) {}
 
 VITask::VITask(std::string id)
     : variables_(VIVariant::Scope::Task, std::move(id), [this](const VIVariant* removing) {
@@ -216,8 +215,8 @@ VITask::VITask(std::string id)
               unbind(*removing);
           }
       }), impl_(std::make_unique<Impl>()) {
-    if (this->id().empty()) {
-        throw std::invalid_argument("Task ID must not be empty");
+    if (!detail::validUid(variables_.origin_.taskId)) {
+        throw std::invalid_argument("Expected a task UUID v4");
     }
 }
 

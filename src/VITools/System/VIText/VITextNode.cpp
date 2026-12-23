@@ -20,6 +20,7 @@ void validateUtf8(const std::string& text, int code) {
         text.data(), static_cast<int>(text.size()), nullptr, 0))) throw Failure(code, "Invalid UTF-8");
 }
 
+// 相对路径以工程目录为基准。这里仅做词法规范化，不解析符号链接，绝对路径可直接指定。
 fs::path resolve(const std::string& name, const std::string& directory) {
     validateUtf8(name, 1002);
     if (name.empty() || name.find('\0') != name.npos) throw Failure(1002, "Empty or invalid file path");
@@ -42,6 +43,7 @@ void checkStop(const std::atomic<bool>& stop) {
     if (stop.load()) throw Failure(1010, "Write cancelled");
 }
 
+// 持有写入句柄和待提交的临时文件。异常或取消时先关闭句柄，再尝试清理临时文件。
 struct File {
     HANDLE handle = INVALID_HANDLE_VALUE;
     fs::path temporary;
@@ -53,11 +55,12 @@ struct File {
 
 void writeRecord(const fs::path& path, const Config& config, const std::string& data,
                  const std::atomic<bool>& stop, std::uint64_t& written) {
-    // Bounded lock pool shared by all instances of this DLL.
+    // 同一 DLL 的实例共用固定数量的锁。路径散列冲突只会使不同文件的写入串行执行。
     static std::array<std::mutex, 128> locks;
     auto key = path.wstring();
     CharLowerBuffW(key.data(), static_cast<DWORD>(key.size()));
     std::lock_guard<std::mutex> lock(locks[std::hash<std::wstring>{}(key) % locks.size()]);
+    // 等锁期间也可能收到停止请求，获得锁后再次检查，尽量避免取消后仍创建目录或文件。
     checkStop(stop);
     std::error_code ec;
     if (!fs::is_directory(path.parent_path(), ec)) {
@@ -72,6 +75,7 @@ void writeRecord(const fs::path& path, const Config& config, const std::string& 
                                   config.createFile ? OPEN_ALWAYS : OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     } else {
         if (!config.createFile && !fs::is_regular_file(path, ec)) throw Failure(1004, "Target file missing");
+        // 覆盖模式先在目标目录独占创建临时文件。名称冲突时换用下一个序号，不截断已有文件。
         static std::atomic<unsigned long long> sequence{0};
         for (int i = 0; i < 32; ++i) {
             auto tmp = path;
@@ -89,6 +93,7 @@ void writeRecord(const fs::path& path, const Config& config, const std::string& 
     DWORD count = 0;
     if (!WriteFile(file.handle, data.data(), static_cast<DWORD>(data.size()), &count, nullptr))
         ioError(1005, "Write file");
+    // 追加直接修改目标，短写或刷新失败时仍可能已有字节落入文件，保留实际写入量供诊断。
     if (config.append) written = count;
     if (count != data.size()) throw Failure(1005, "Incomplete record");
     if (!FlushFileBuffers(file.handle)) ioError(1005, "Flush file");
@@ -96,6 +101,8 @@ void writeRecord(const fs::path& path, const Config& config, const std::string& 
     file.handle = INVALID_HANDLE_VALUE;
     if (!closed) ioError(1005, "Close file");
     if (!config.append) {
+        // 覆盖模式直到替换成功才计入写入量。
+        // 禁止创建时用 ReplaceFileW 要求目标仍然存在。
         checkStop(stop);
         const BOOL replaced = config.createFile
             ? MoveFileExW(file.temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
@@ -114,6 +121,7 @@ class VITextNode final : public VINode {
     std::string path, text;
     std::uint64_t written = 0;
 
+    // 成功和失败共用六个输出槽，依次为成功标志、正文、目标路径、字节数、错误码和诊断信息。
     void publish(int code, const std::string& message) {
         if (auto* v = dynamic_cast<VIBasicVariant<bool>*>(getOutput(0))) v->value = code == 0;
         if (auto* v = dynamic_cast<VIStringVariant*>(getOutput(1))) v->setValue(text);
@@ -133,6 +141,8 @@ class VITextNode final : public VINode {
         else return typed->value;
     }
 
+    // 每轮重新读取选项，允许绑定的变量在两次执行之间改变。
+    // 250～255 号槽不参与此模式的数据拼接。
     Config options() const {
         Config current;
         current.path = config.path;
@@ -150,6 +160,8 @@ public:
     void initialize() override {
         if (!getNodeArg()) throw Failure(1001, "Missing node arguments");
         config = parseConfig(getNodeArg()->config);
+        // 仅非旧版输入且配置原文恰为 "{}" 时使用选项槽。
+        // 有空白的 JSON 空对象也会走配置模式。
         slots = !getNodeArg()->legacyInputs && getNodeArg()->config == "{}";
     }
     void preProcess() override {
@@ -165,6 +177,8 @@ public:
         const auto& current = slots ? settings : config;
         std::string result;
         bool first = true;
+        // 按是否已经输出过字段决定分隔符。
+        // 空字符串同样占一列，不能用 result.empty() 判断。
         auto append = [&](const Item& item, const VIVariant* value) {
             checkStop(stopped);
             if (!first) result += current.separator;
@@ -175,6 +189,7 @@ public:
             Item item;
             item.trueText = "true";
             item.falseText = "false";
+            // 自动模式跳过未绑定且没有有效默认值的槽位。配置模式可将 250～255 号槽也作为数据。
             for (unsigned i = 1; i <= (slots ? 249u : 255u); ++i) {
                 auto* value = getInput(i);
                 if (!value || value->type() == VITypeId::Unknown) continue;
@@ -183,17 +198,20 @@ public:
                 append(item, value);
             }
         } else {
+            // 按配置顺序输出，允许多次引用同一输入，并为每次引用指定不同格式。
             for (const auto& item : config.items) append(item, item.input ? getInput(item.input) : nullptr);
         }
         if (first) throw Failure(1001, "请绑定至少一个数据槽位或填写默认值");
         validateUtf8(result, 1007);
         text = std::move(result);
+        // 0 号槽优先于配置路径。输出正文不含自动补的行尾，实际写入字节数包含行尾。
         const auto target = resolve(option<std::string>(0, current.path), getNodeArg()->projectDirectory);
         path = target.u8string();
         writeRecord(target, current, text + current.newline, stopped, written);
         publish(0, {});
     } catch (const Failure& e) {
         publish(e.code, e.what());
+        // 取消通过输出码 1010 告知调用方，其他错误继续抛出，让任务层记录执行失败。
         if (e.code != 1010) throw;
     } catch (const std::exception& e) {
         publish(1005, e.what());

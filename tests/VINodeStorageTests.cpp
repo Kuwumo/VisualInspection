@@ -77,13 +77,13 @@ void saveNodes(const fs::path& path) {
     VIProjectManager manager;
     manager.createProject("Inspection");
     auto& project = manager.requireProject();
-    project.createTask("ready");
-    project.createTask("temporary");
-    project.createTask("inspect");
-    auto& task = project.task("inspect");
+    const auto readyId = project.createTask("ready");
+    const auto temporaryId = project.createTask("temporary");
+    const auto inspectId = project.createTask("inspect");
+    auto& task = project.task(inspectId);
     // 让已绑定的模型记录发生移动，后续节点操作仍须按任务 ID 找到原任务。
-    project.removeTask("temporary");
-    project.task("ready").createNode(args("a", "first"), basic, destroy, "test.basic");
+    project.removeTask(temporaryId);
+    project.task(readyId).createNode(args("a", "first"), basic, destroy, "test.basic");
     manager.saveProject(path);
 
     const auto& first = task.createNode(args("a", "old"), basic, destroy, "test.basic");
@@ -137,14 +137,14 @@ void missingFactories(const fs::path& path) {
     manager.registerNodeType("test.basic", basic, destroy);
     manager.openProject(path);
     auto& project = manager.requireProject();
-    auto& task = project.task("inspect");
+    auto& task = project.task(project.data().tasks.at(1).id);
     const auto& nodes = project.data().tasks.at(1).nodes;
     check(!manager.hasUnsavedChanges() && task.nodeCount() == 4 && nodes.size() == 4 &&
           nodes[0].id == "a" && nodes[1].id == "filter" && nodes[2].id == "b" &&
           nodes[3].id == "extra" && nodes[1].name == "original" && live == 3,
           "Reopen mixed order with placeholders and no unkeyed node");
     const auto warnings = task.missingNodeWarnings();
-    check(warnings.size() == 2 && warnings[0].find("inspect") != std::string::npos &&
+    check(warnings.size() == 2 && warnings[0].find(project.data().tasks.at(1).id) != std::string::npos &&
           warnings[0].find("filter") != std::string::npos &&
           warnings[0].find("test.plugin") != std::string::npos &&
           warnings[1].find("extra") != std::string::npos, "Missing factory diagnostics");
@@ -161,11 +161,11 @@ void missingFactories(const fs::path& path) {
     expectError<std::logic_error>([&] {
         runner.start([&] { return std::vector<VITask*>{&task}; }, false);
     });
-    project.setTaskSelected("inspect", false);
+    project.setTaskSelected(project.data().tasks.at(1).id, false);
     project.run(runner, false);
     check(runs == Runs{"basic:a:first"}, "Unaffected task must still run");
     runs.clear();
-    project.setTaskSelected("inspect", true);
+    project.setTaskSelected(project.data().tasks.at(1).id, true);
     manager.saveProject();
 
     task.renameNode("filter", "restored");
@@ -196,7 +196,7 @@ void allFactories(const fs::path& path) {
     manager.openProject(path);
     auto& project = manager.requireProject();
     const auto& nodes = project.data().tasks.at(1).nodes;
-    check(!manager.hasUnsavedChanges() && project.task("inspect").missingNodeWarnings().empty() &&
+    check(!manager.hasUnsavedChanges() && project.task(project.data().tasks.at(1).id).missingNodeWarnings().empty() &&
           nodes.size() == 3 && nodes[0].id == "b" && nodes[1].id == "a" &&
           nodes[2].id == "filter" && nodes[2].typeKey == "test.plugin" && nodes[2].name == "restored",
           "Resaved placeholder definition and order");

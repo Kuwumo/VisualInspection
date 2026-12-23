@@ -38,7 +38,7 @@ void scalar(VIVariableManager& variables, VITypeId type, T initial, T updated) {
 }
 
 void supportedTypes() {
-    VITask task("all-types");
+    VITask task;
     auto& vars = task.variables();
     auto& unknown = vars.create("empty", VITypeId::Unknown);
     check(unknown.id() && unknown.name() == "empty" && unknown.type() == VITypeId::Unknown &&
@@ -86,7 +86,7 @@ void supportedTypes() {
     check(array.size() == 1 && array.at(0).parent == &array, "Failed update changed array");
     check(vars.size() == 17 && vars.list().front() == &unknown, "All non-custom types");
     for (const auto* item : vars.list()) {
-        check(item->isTaskVariable() && !item->isProjectVariable() && item->taskId() == "all-types",
+        check(item->isTaskVariable() && !item->isProjectVariable() && item->taskId() == task.id(),
               "Task ownership after value update");
     }
 }
@@ -137,16 +137,16 @@ void scopesAndBindings() {
     VIProjectManager manager;
     manager.createProject("one");
     auto& project = manager.requireProject();
-    project.createTask("a");
-    project.createTask("b");
-    auto& a = project.task("a");
-    auto& b = project.task("b");
+    const auto aId = project.createTask("a");
+    const auto bId = project.createTask("b");
+    auto& a = project.task(aId);
+    auto& b = project.task(bId);
     auto& shared = project.variables().create("value", VITypeId::Int32);
     auto& local = a.variables().create("value", VITypeId::Int32);
     auto& other = b.variables().create("value", VITypeId::Int32);
     check(shared.isProjectVariable() && !shared.isTaskVariable() && shared.taskId().empty(),
           "Project variable origin");
-    check(a.id() == "a" && local.taskId() == a.id() && other.taskId() == "b" &&
+    check(a.id() == aId && local.taskId() == a.id() && other.taskId() == bId &&
           local.isTaskVariable() && !local.isProjectVariable(), "Task variable origin");
     check(&local != &other && &shared != &local && a.variables().find("value") == &local,
           "Same names must be isolated");
@@ -183,11 +183,11 @@ void scopesAndBindings() {
     const auto targetId = target.id();
     b.variables().rename(targetId, "renamed");
     target = dynamic_cast<Int&>(shared);
-    check(target.name() == "renamed" && target.id() == targetId && target.taskId() == "b",
+    check(target.name() == "renamed" && target.id() == targetId && target.taskId() == bId,
           "Assignment changed destination identity");
     Int moved(std::move(target));
     check(moved.scope() == VIVariant::Scope::Unscoped && target.name() == "renamed" &&
-          target.taskId() == "b", "Move transferred task ownership");
+          target.taskId() == bId, "Move transferred task ownership");
     reject(moved);
     VITask standalone;
     const auto& independent = probe(standalone, standalone.variables());
@@ -210,10 +210,10 @@ void scopesAndBindings() {
     check(!manager.requireProject().variables().find("shared"), "Project isolation");
     auto& foreign = manager.requireProject().variables().create("value", VITypeId::Bool);
     reject(foreign);
-    manager.requireProject().createTask("b");
-    auto& foreignLocal = manager.requireProject().task("b").variables().create("renamed", VITypeId::Int32);
-    check(foreignLocal.taskId() == other.taskId() && foreignLocal.id() == other.id(),
-          "Expected matching task and variable IDs in different projects");
+    const auto foreignId = manager.requireProject().createTask("b");
+    auto& foreignLocal = manager.requireProject().task(foreignId).variables().create("renamed", VITypeId::Int32);
+    check(foreignLocal.taskId() != other.taskId() && foreignLocal.id() == other.id(),
+          "Same name in another project must have a distinct task UUID");
     reject(foreignLocal);
     expectError<std::invalid_argument>([&] { a.bindOutput("n", 0, &foreign); });
     check(left.getOutput(0) == &shared && right.getInput(255) == &shared,
@@ -224,9 +224,9 @@ void scopesAndBindings() {
     project.variables().remove(shared.id());
     check(left.getOutput(0) == original && right.getInput(255) == originalInput &&
           right.getOutput(0) == &other, "Restore defaults across tasks");
-    project.removeTask("b");
-    project.createTask("b");
-    check(!project.task("b").variables().size(), "Removed task variables survived");
+    project.removeTask(bId);
+    const auto newId = project.createTask("b");
+    check(newId != bId && !project.task(newId).variables().size(), "Removed task variables survived");
 }
 }
 

@@ -2,6 +2,7 @@
 // 修改时间：2026-12-18
 
 #include "ToolboxFixture.h"
+#include "VIBase/VIJson.h"
 
 #ifdef VISUALINSPECTION_HAS_VILOG
 #include "VILog/VILogger.h"
@@ -162,16 +163,21 @@ void startup() {
     auto process = startServer(work, executable);
     check(contains(tcpExchange("{\"v\":1,\"id\":\"s1\",\"cmd\":\"system.ping\",\"params\":{}}"), "\"pong\":true"), "V1 ping");
     try {
+        std::string textTask;
         for (const auto* request : {
             R"({"v":1,"id":"a","cmd":"project.create","params":{"name":"text"}})",
-            R"({"v":1,"id":"b","cmd":"task.create","params":{"projectId":"1","taskId":"t"}})",
+            R"({"v":1,"id":"b","cmd":"task.create","params":{"projectId":"1","name":"t"}})",
             R"({"v":1,"id":"c","cmd":"node.create","params":{"projectId":"1","taskId":"t","nodeId":"n","typeKey":"System.Text"}})",
             R"({"v":1,"id":"d","cmd":"node.default.set","params":{"projectId":"1","taskId":"t","nodeId":"n","slot":1,"type":"String","value":"default"}})",
             R"({"v":1,"id":"e","cmd":"variable.create","params":{"projectId":"1","scope":"project","name":"width","type":"Int32","value":42}})",
             R"({"v":1,"id":"f","cmd":"node.bind","params":{"projectId":"1","taskId":"t","nodeId":"n","direction":"input","slot":1,"variable":{"scope":"project","variableId":"1"}}})",
             R"({"v":1,"id":"g","cmd":"project.saveAs","params":{"projectId":"1","path":"text.vipro"}})",
             R"({"v":1,"id":"h","cmd":"task.run","params":{"projectId":"1","taskId":"t","mode":"once"}})"}) {
-            auto reply = tcpExchange(request);
+            auto message = vi::json::parse(request);
+            auto& params = message["params"];
+            if (params.contains("taskId")) params["taskId"] = textTask;
+            auto reply = tcpExchange(message.dump());
+            if (message["cmd"] == "task.create") textTask = vi::json::parse(reply).at("result").at("taskId").get<std::string>();
             check(contains(reply, "\"ok\":true"), reply.c_str());
         }
         check(contains(tcpExchange(R"({"v":1,"id":"i","cmd":"run.wait","params":{"runId":"1","timeoutMs":3000}})"),
@@ -222,9 +228,9 @@ void startup() {
         check(contains(tcpExchange(R"({"v":1,"id":"s3","cmd":"system.ping","params":{}})"), "\"pong\":true"), "V1 port reuse");
         check(contains(tcpExchange(R"({"v":1,"id":"p0","cmd":"node.types","params":{}})"), "probe"), "plugin catalog");
         check(contains(tcpExchange(R"({"v":1,"id":"p1","cmd":"project.create","params":{"name":"demo"}})"), "\"ok\":true"), "plugin project");
-        check(contains(tcpExchange(R"({"v":1,"id":"p2","cmd":"task.create","params":{"projectId":"1","taskId":"t"}})"), "\"ok\":true"), "plugin task");
-        check(contains(tcpExchange(R"({"v":1,"id":"p3","cmd":"node.create","params":{"projectId":"1","taskId":"t","nodeId":"n","typeKey":"probe","name":"test"}})"), "\"ok\":true"), "plugin node");
-        check(contains(tcpExchange(R"({"v":1,"id":"p4","cmd":"task.run","params":{"projectId":"1","taskId":"t","mode":"once"}})"), "runId"), "plugin run");
+        const auto pluginTask = vi::json::parse(tcpExchange(R"({"v":1,"id":"p2","cmd":"task.create","params":{"projectId":"1","name":"t"}})")).at("result").at("taskId").get<std::string>();
+        check(contains(tcpExchange(R"({"v":1,"id":"p3","cmd":"node.create","params":{"projectId":"1","taskId":")" + pluginTask + R"(","nodeId":"n","typeKey":"probe","name":"test"}})"), "\"ok\":true"), "plugin node");
+        check(contains(tcpExchange(R"({"v":1,"id":"p4","cmd":"task.run","params":{"projectId":"1","taskId":")" + pluginTask + R"(","mode":"once"}})"), "runId"), "plugin run");
         check(contains(tcpExchange(R"({"v":1,"id":"p5","cmd":"run.wait","params":{"runId":"1","timeoutMs":3000}})"), "\"state\":\"succeeded\""), "plugin completion");
     } catch (...) {
         stopServer(again);
@@ -301,23 +307,28 @@ void runtime() {
     check(contains(call(protocol, R"({"v":1,"id":"closeCopy","cmd":"project.close","params":{"projectId":"3"}})"),
                    "\"ok\":true"), "Close external copy");
 
-    check(contains(call(protocol, R"({"v":1,"id":"t1","cmd":"task.create","params":{"projectId":"1","taskId":"inspect"}})"), "\"ok\":true"),
-          "V5 task");
-    check(contains(call(protocol, R"({"v":1,"id":"t2","cmd":"task.create","params":{"projectId":"1","taskId":"other"}})"), "\"ok\":true"),
-          "V5 second task");
-    check(contains(call(protocol, R"({"v":1,"id":"t3","cmd":"task.move","params":{"projectId":"1","taskId":"other","index":0}})"), "\"ok\":true"),
+    auto createTask = [&](const std::string& id) {
+        const auto reply = call(protocol, R"({"v":1,"id":")" + id + R"(","cmd":"task.create","params":{"projectId":"1","name":"inspect"}})");
+        return vi::json::parse(reply).at("result").at("taskId").get<std::string>();
+    };
+    const auto inspectId = createTask("t1");
+    const auto otherId = createTask("t2");
+    check(inspectId != otherId && inspectId.size() == 36 && inspectId[14] == '4', "Same-name task UUIDs");
+    check(contains(call(protocol, R"({"v":1,"id":"byName","cmd":"task.get","params":{"projectId":"1","taskId":"inspect"}})"), "NOT_FOUND"), "Task name is not an ID");
+    check(contains(call(protocol, R"({"v":1,"id":"byId","cmd":"task.get","params":{"projectId":"1","taskId":")" + inspectId + R"("}})"), "\"name\":\"inspect\""), "Display name");
+    check(contains(call(protocol, R"({"v":1,"id":"t3","cmd":"task.move","params":{"projectId":"1","taskId":")" + otherId + R"(","index":0}})"), "\"ok\":true"),
           "V5 move");
-    check(contains(call(protocol, R"({"v":1,"id":"t4","cmd":"task.setSelected","params":{"projectId":"1","taskId":"other","selected":false}})"),
+    check(contains(call(protocol, R"({"v":1,"id":"t4","cmd":"task.setSelected","params":{"projectId":"1","taskId":")" + otherId + R"(","selected":false}})"),
                    "\"ok\":true"),
           "V5 select");
     check(contains(call(protocol, R"({"v":1,"id":"n0","cmd":"node.types","params":{}})"), "probe"), "V5 types");
-    check(contains(call(protocol, R"({"v":1,"id":"n1","cmd":"node.create","params":{"projectId":"1","taskId":"inspect","nodeId":"check","typeKey":"probe","name":"阈值检测"}})"),
+    check(contains(call(protocol, R"({"v":1,"id":"n1","cmd":"node.create","params":{"projectId":"1","taskId":")" + inspectId + R"(","nodeId":"check","typeKey":"probe","name":"阈值检测"}})"),
                    "\"state\":"),
           "V5 create node");
-    check(contains(call(protocol, R"({"v":1,"id":"n2","cmd":"node.rename","params":{"projectId":"1","taskId":"inspect","nodeId":"check","name":"灰度检查"}})"),
+    check(contains(call(protocol, R"({"v":1,"id":"n2","cmd":"node.rename","params":{"projectId":"1","taskId":")" + inspectId + R"(","nodeId":"check","name":"灰度检查"}})"),
                    "\"ok\":true"),
           "V5 rename");
-    check(contains(call(protocol, R"({"v":1,"id":"nmiss","cmd":"node.create","params":{"projectId":"1","taskId":"inspect","nodeId":"ghost","typeKey":"missing.type"}})"),
+    check(contains(call(protocol, R"({"v":1,"id":"nmiss","cmd":"node.create","params":{"projectId":"1","taskId":")" + inspectId + R"(","nodeId":"ghost","typeKey":"missing.type"}})"),
                    "MISSING_FACTORY"),
           "V5 missing factory");
 
@@ -356,45 +367,45 @@ void runtime() {
     check(contains(call(protocol, R"({"v":1,"id":"badb64","cmd":"variable.create","params":{"projectId":"1","scope":"project","name":"badb","type":"Struct","value":{"base64":"***"}}})"),
                    "INVALID_PARAMS"),
           "V6 bad base64");
-    check(contains(call(protocol, R"({"v":1,"id":"tmp","cmd":"variable.create","params":{"projectId":"1","scope":"task","taskId":"inspect","name":"threshold","type":"Int32","temporary":true,"value":128}})"),
+    check(contains(call(protocol, R"({"v":1,"id":"tmp","cmd":"variable.create","params":{"projectId":"1","scope":"task","taskId":")" + inspectId + R"(","name":"threshold","type":"Int32","temporary":true,"value":128}})"),
                    "variableId"),
           "V6 temporary");
-    check(contains(call(protocol, R"({"v":1,"id":"tmpget","cmd":"variable.get","params":{"projectId":"1","scope":"task","taskId":"inspect","name":"threshold"}})"),
+    check(contains(call(protocol, R"({"v":1,"id":"tmpget","cmd":"variable.get","params":{"projectId":"1","scope":"task","taskId":")" + inspectId + R"(","name":"threshold"}})"),
                    "\"initialValue\":128"),
           "V6 initial");
 
     check(contains(call(protocol, R"({"v":1,"id":"out","cmd":"variable.create","params":{"projectId":"1","scope":"project","name":"matched","type":"Bool","value":false}})"),
                    "variableId"),
           "V7 output var");
-    check(contains(call(protocol, R"({"v":1,"id":"b1","cmd":"node.bind","params":{"projectId":"1","taskId":"inspect","nodeId":"check","direction":"input","slot":0,"variable":{"scope":"task","taskId":"inspect","variableId":"1"}}})"),
+    check(contains(call(protocol, R"({"v":1,"id":"b1","cmd":"node.bind","params":{"projectId":"1","taskId":")" + inspectId + R"(","nodeId":"check","direction":"input","slot":0,"variable":{"scope":"task","taskId":")" + inspectId + R"(","variableId":"1"}}})"),
                    "\"ok\":true"),
           "V7 bind in");
-    check(contains(call(protocol, R"({"v":1,"id":"b2","cmd":"node.bind","params":{"projectId":"1","taskId":"inspect","nodeId":"check","direction":"output","slot":0,"variable":{"scope":"project","variableId":"18"}}})"),
+    check(contains(call(protocol, R"({"v":1,"id":"b2","cmd":"node.bind","params":{"projectId":"1","taskId":")" + inspectId + R"(","nodeId":"check","direction":"output","slot":0,"variable":{"scope":"project","variableId":"18"}}})"),
                    "\"ok\":true"),
           "V7 bind out");
     for (auto slot : {0u, 1u}) {
         try {
-            core.bindNode(1, "inspect", "check", "input", slot, {}, 18);
+            core.bindNode(1, inspectId, "check", "input", slot, {}, 18);
             check(false, "wrong type or undefined slot accepted");
         } catch (const vi::core::VIFault& fault) {
             check(fault.error().code == "INVALID_BINDING", "binding error code");
         }
-        auto bindings = core.bindings(1, "inspect", "check");
+        auto bindings = core.bindings(1, inspectId, "check");
         check(bindings.size() == 2 && bindings.front().direction == "input" &&
               bindings.front().variableId == 1, "failed rebind retained input");
     }
-    check(contains(call(protocol, R"({"v":1,"id":"b3","cmd":"node.bind","params":{"projectId":"1","taskId":"inspect","nodeId":"check","direction":"input","slot":256,"variable":{"scope":"task","taskId":"inspect","variableId":"1"}}})"),
+    check(contains(call(protocol, R"({"v":1,"id":"b3","cmd":"node.bind","params":{"projectId":"1","taskId":")" + inspectId + R"(","nodeId":"check","direction":"input","slot":256,"variable":{"scope":"task","taskId":")" + inspectId + R"(","variableId":"1"}}})"),
                    "INVALID_PARAMS"),
           "V7 slot 256");
-    check(contains(call(protocol, R"({"v":1,"id":"b4","cmd":"node.unbind","params":{"projectId":"1","taskId":"inspect","nodeId":"check","direction":"output","slot":0}})"),
+    check(contains(call(protocol, R"({"v":1,"id":"b4","cmd":"node.unbind","params":{"projectId":"1","taskId":")" + inspectId + R"(","nodeId":"check","direction":"output","slot":0}})"),
                    "\"ok\":true"),
           "V7 unbind");
 
-    check(contains(call(protocol, R"({"v":1,"id":"empty","cmd":"task.run","params":{"projectId":"1","taskId":"other","mode":"once"}})"), "EMPTY_PLAN"),
+    check(contains(call(protocol, R"({"v":1,"id":"empty","cmd":"task.run","params":{"projectId":"1","taskId":")" + otherId + R"(","mode":"once"}})"), "EMPTY_PLAN"),
           "V8 empty");
-    const auto missingRun = call(protocol, R"({"v":1,"id":"missing","cmd":"node.run","params":{"projectId":"1","taskId":"inspect","nodeId":"deleted","mode":"once"}})");
+    const auto missingRun = call(protocol, R"({"v":1,"id":"missing","cmd":"node.run","params":{"projectId":"1","taskId":")" + inspectId + R"(","nodeId":"deleted","mode":"once"}})");
     check(contains(missingRun, "NOT_FOUND") && contains(missingRun, "deleted"), "Missing node should identify the deleted node");
-    const auto started = call(protocol, R"({"v":1,"id":"r1","cmd":"node.run","params":{"projectId":"1","taskId":"inspect","nodeId":"check","mode":"once"}})");
+    const auto started = call(protocol, R"({"v":1,"id":"r1","cmd":"node.run","params":{"projectId":"1","taskId":")" + inspectId + R"(","nodeId":"check","mode":"once"}})");
     check(contains(started, "runId"), "V8 node run");
     const auto waited = waitReply(protocol, R"({"v":1,"id":"r2","cmd":"run.wait","params":{"runId":"1","timeoutMs":3000}})");
     check(contains(waited, "succeeded") || contains(waited, "failed"), "V8 wait");
@@ -402,7 +413,7 @@ void runtime() {
               contains(call(protocol, R"({"v":1,"id":"stf","cmd":"run.status","params":{"runId":"1"}})"), "failed"),
           "V8 finished");
 
-    const auto looped = call(protocol, R"({"v":1,"id":"r3","cmd":"task.run","params":{"projectId":"1","taskId":"inspect","mode":"loop"}})");
+    const auto looped = call(protocol, R"({"v":1,"id":"r3","cmd":"task.run","params":{"projectId":"1","taskId":")" + inspectId + R"(","mode":"loop"}})");
     check(contains(looped, "runId"), "V9 loop");
     check(contains(call(protocol, R"({"v":1,"id":"r4","cmd":"run.wait","params":{"runId":"2","timeoutMs":0}})"), "\"timedOut\":true"),
           "V9 timeout");
@@ -431,13 +442,13 @@ void runtime() {
     check(contains(call(protocol, R"({"v":1,"id":"l1","cmd":"log.get","params":{}})"), "NOT_SUPPORTED"), "V10 no log");
 #endif
 
-    check(contains(call(protocol, R"({"v":1,"id":"v11bind","cmd":"node.bind","params":{"projectId":"1","taskId":"inspect","nodeId":"check","direction":"output","slot":0,"variable":{"scope":"project","variableId":"18"}}})"),
+    check(contains(call(protocol, R"({"v":1,"id":"v11bind","cmd":"node.bind","params":{"projectId":"1","taskId":")" + inspectId + R"(","nodeId":"check","direction":"output","slot":0,"variable":{"scope":"project","variableId":"18"}}})"),
                    "\"ok\":true"),
           "V11 rebind");
-    check(contains(call(protocol, R"({"v":1,"id":"v11set","cmd":"variable.setValue","params":{"projectId":"1","scope":"task","taskId":"inspect","variableId":"1","value":128}})"),
+    check(contains(call(protocol, R"({"v":1,"id":"v11set","cmd":"variable.setValue","params":{"projectId":"1","scope":"task","taskId":")" + inspectId + R"(","variableId":"1","value":128}})"),
                    "\"ok\":true"),
           "V11 threshold");
-    const auto inspect = call(protocol, R"({"v":1,"id":"v11run","cmd":"node.run","params":{"projectId":"1","taskId":"inspect","nodeId":"check","mode":"once"}})");
+    const auto inspect = call(protocol, R"({"v":1,"id":"v11run","cmd":"node.run","params":{"projectId":"1","taskId":")" + inspectId + R"(","nodeId":"check","mode":"once"}})");
     check(contains(inspect, "runId"), "V11 run");
     const auto inspectWait = waitReply(protocol, R"({"v":1,"id":"v11wait","cmd":"run.wait","params":{"runId":"3","timeoutMs":3000}})");
     check(contains(inspectWait, "succeeded") || contains(inspectWait, "failed"), "V11 wait");

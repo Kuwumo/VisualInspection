@@ -110,6 +110,7 @@ struct VIProjectView : VIProjectSummary {
 
 struct VITaskView {
     std::string taskId;
+    std::string name;
     std::size_t index = 0;
     bool selected = true;
     std::size_t nodeCount = 0;

@@ -17,7 +17,7 @@
 - [VICore.h](../../src/VICore/VICore.h) 扩展为持有运行时状态的公开类，覆盖工程、任务、节点、变量、绑定和执行。协议类只链接公开 `VICore`，不链接 `VICoreInternal`，不持有节点或变量的裸指针。公开方法返回值副本或结构化错误。
 - 协议类只调用公开 `VICore`。`VICore` 内部再适配 [VIProjectManager](../../src/VICore/VIProjectManager.h)、[VIProjectRuntime](../../src/VICore/VIProjectRuntime.h)、[VITask / VITaskRunner](../../src/VICore/VITask.h) 和 [VIVariableManager](../../src/VICore/VIVariableManager.h)。这些内部类不导出。`VICore` 提供只读快照（节点状态、绑定、临时初值）、按类型键创建节点、单节点初始化/释放/执行和异步运行记录。
 - `system.*` 由协议类汇总；`log.*` 由协议类调用 [VILog](../../src/VILog/VILogger.h)。`main` 创建全进程唯一的日志实例，注入 VIBase、VICore 和协议类。Runtime 按 `info`、`debug`、`err` 等现有级别记录操作。日志支持写消息、监视配置文件，以及生效配置查询、更新和主动重载。日志不属于某个工程。
-- 不改变 `.vipro` 格式。不传 DLL 路径、函数地址、内存地址或上下文；不开放任意文件读写、删除工程文件或修改历史日志。当前 [VINodeArgs](../../src/VIBase/VINodeArgs.h) 没有通用算法参数模型，首版不定义任意 `params` 写入节点的接口。任务没有独立显示名，任务 ID、节点 ID 和类型键不支持原地修改。
+- 不传 DLL 路径、函数地址、内存地址或上下文；不开放任意文件读写、删除工程文件或修改历史日志。当前 [VINodeArgs](../../src/VIBase/VINodeArgs.h) 没有通用算法参数模型，首版不定义任意 `params` 写入节点的接口。任务有独立显示名，任务 ID、节点 ID 和类型键不支持原地修改。
 
 ### 1.2 启动和退出
 
@@ -44,7 +44,7 @@
 ### 2.1 标识、顺序与文件
 
 - `projectId`、`variableId`、`runId` 是服务端分配的正 `uint64` 规范十进制**字符串**，不含符号或前导零。工程和运行 ID 仅在本次进程有效；变量 ID 只在所属作用域唯一。未选择工程返回 `null`，不传内部哨兵 `0`。
-- `taskId`、`nodeId` 和 `typeKey` 为非空 UTF-8 字符串，区分大小写。任务 ID 在工程内唯一，节点 ID 在任务内唯一。工程名、变量名和元数据键非空，节点显示名可以为空或重复。文本标识不得含 NUL。
+- `taskId` 为小写 UUID v4，`nodeId` 和 `typeKey` 为非空 UTF-8 字符串，区分大小写。任务 ID 在工程内唯一，节点 ID 在任务内唯一。工程名、变量名和元数据键非空，节点显示名可以为空或重复。文本标识不得含 NUL。
 - 凡带 `projectId` 的操作，除 `project.switch` 外均要求它等于当前工程 ID。先校验再查子对象，不隐式切换。`index` 为移动后的 **0 基**下标，必须小于当前列表长度；数据库 `position` 从 1 开始。节点输入、输出各有 256 个槽位，`slot` 为整数 0–255。
 - `path` 是工作目录下 `projects/` 内的相对 `.vipro` 路径；日志 `file` 相对配置目录且限于 `logs/` 内的 `.log` 文件。协议路径用 `/`。拒绝绝对路径、盘符、`..`、控制字符和通过链接越界的路径；对已有文件和新文件的实际父目录都检查归属。响应只给相对路径。部署时由宿主准备根目录。
 
@@ -130,26 +130,26 @@ projectUid 为持久 UUID，projectId 为当前会话句柄。工程允许同名
 
 ## 5. 任务
 
-新任务追加到末尾，默认 `selected:true`。`task.list` 按执行顺序返回，`task.get` 返回单个同形对象。取消选中只影响工程级执行，不影响显式 `task.run`。删除任务同时释放其节点、绑定和私有变量，保留工程变量。
+`task.create` 接收非空的 `name`，由服务端生成并返回 `taskId`。名称可以重复，不能用作查询、绑定或执行的依据。后续请求使用实际返回的 UUID。新任务追加到末尾，默认 `selected:true`。`task.list` 按执行顺序返回，`task.get` 返回单个同形对象。取消选中只影响工程级执行，不影响显式 `task.run`。删除任务同时释放其节点、绑定和私有变量，保留工程变量。
 
 ```jsonl
-{"v":1,"id":"t1","cmd":"task.create","params":{"projectId":"1","taskId":"inspect"}}
-{"v":1,"id":"t1","ok":true,"result":{}}
+{"v":1,"id":"t1","cmd":"task.create","params":{"projectId":"1","name":"inspect"}}
+{"v":1,"id":"t1","ok":true,"result":{"taskId":"83b139ba-8636-4260-93d5-108dcf10a412"}}
 {"v":1,"id":"t2","cmd":"task.list","params":{"projectId":"1"}}
-{"v":1,"id":"t2","ok":true,"result":{"tasks":[{"taskId":"inspect","index":0,"selected":true,"nodeCount":1,"running":false}]}}
-{"v":1,"id":"t3","cmd":"task.get","params":{"projectId":"1","taskId":"inspect"}}
-{"v":1,"id":"t3","ok":true,"result":{"taskId":"inspect","index":0,"selected":true,"nodeCount":1,"running":false}}
-{"v":1,"id":"t4","cmd":"task.move","params":{"projectId":"1","taskId":"inspect","index":0}}
+{"v":1,"id":"t2","ok":true,"result":{"tasks":[{"taskId":"83b139ba-8636-4260-93d5-108dcf10a412","name":"inspect","index":0,"selected":true,"nodeCount":1,"running":false}]}}
+{"v":1,"id":"t3","cmd":"task.get","params":{"projectId":"1","taskId":"83b139ba-8636-4260-93d5-108dcf10a412"}}
+{"v":1,"id":"t3","ok":true,"result":{"taskId":"83b139ba-8636-4260-93d5-108dcf10a412","name":"inspect","index":0,"selected":true,"nodeCount":1,"running":false}}
+{"v":1,"id":"t4","cmd":"task.move","params":{"projectId":"1","taskId":"83b139ba-8636-4260-93d5-108dcf10a412","index":0}}
 {"v":1,"id":"t4","ok":true,"result":{}}
-{"v":1,"id":"t5","cmd":"task.setSelected","params":{"projectId":"1","taskId":"inspect","selected":false}}
+{"v":1,"id":"t5","cmd":"task.setSelected","params":{"projectId":"1","taskId":"83b139ba-8636-4260-93d5-108dcf10a412","selected":false}}
 {"v":1,"id":"t5","ok":true,"result":{}}
-{"v":1,"id":"t6","cmd":"task.initialize","params":{"projectId":"1","taskId":"inspect"}}
+{"v":1,"id":"t6","cmd":"task.initialize","params":{"projectId":"1","taskId":"83b139ba-8636-4260-93d5-108dcf10a412"}}
 {"v":1,"id":"t6","ok":true,"result":{}}
-{"v":1,"id":"t7","cmd":"task.release","params":{"projectId":"1","taskId":"inspect"}}
+{"v":1,"id":"t7","cmd":"task.release","params":{"projectId":"1","taskId":"83b139ba-8636-4260-93d5-108dcf10a412"}}
 {"v":1,"id":"t7","ok":true,"result":{}}
-{"v":1,"id":"t8","cmd":"task.remove","params":{"projectId":"1","taskId":"inspect"}}
+{"v":1,"id":"t8","cmd":"task.remove","params":{"projectId":"1","taskId":"83b139ba-8636-4260-93d5-108dcf10a412"}}
 {"v":1,"id":"t8","ok":true,"result":{}}
-{"v":1,"id":"t9","cmd":"task.missingNodes","params":{"projectId":"1","taskId":"inspect"}}
+{"v":1,"id":"t9","cmd":"task.missingNodes","params":{"projectId":"1","taskId":"83b139ba-8636-4260-93d5-108dcf10a412"}}
 {"v":1,"id":"t9","ok":true,"result":{"missing":[{"nodeId":"check","typeKey":"image.threshold"}]}}
 ```
 
@@ -173,21 +173,21 @@ projectUid 为持久 UUID，projectId 为当前会话句柄。工程允许同名
 ```jsonl
 {"v":1,"id":"n1","cmd":"node.types","params":{}}
 {"v":1,"id":"n1","ok":true,"result":{"groups":[{"groupId":"inspect","name":"检测","types":[{"typeKey":"image.threshold","name":"阈值检测","inputs":[{"slot":0,"name":"image","type":"Struct","required":true},{"slot":1,"name":"threshold","type":"Int32","required":true}],"outputs":[{"slot":0,"name":"matched","type":"Bool","required":true}]}]}]}}
-{"v":1,"id":"n2","cmd":"node.create","params":{"projectId":"1","taskId":"inspect","nodeId":"check","typeKey":"image.threshold","name":"阈值检测"}}
+{"v":1,"id":"n2","cmd":"node.create","params":{"projectId":"1","taskId":"83b139ba-8636-4260-93d5-108dcf10a412","nodeId":"check","typeKey":"image.threshold","name":"阈值检测"}}
 {"v":1,"id":"n2","ok":true,"result":{"state":"pending"}}
-{"v":1,"id":"n3","cmd":"node.list","params":{"projectId":"1","taskId":"inspect"}}
+{"v":1,"id":"n3","cmd":"node.list","params":{"projectId":"1","taskId":"83b139ba-8636-4260-93d5-108dcf10a412"}}
 {"v":1,"id":"n3","ok":true,"result":{"nodes":[{"nodeId":"check","index":0,"typeKey":"image.threshold","name":"阈值检测","state":"pending"}]}}
-{"v":1,"id":"n4","cmd":"node.get","params":{"projectId":"1","taskId":"inspect","nodeId":"check"}}
+{"v":1,"id":"n4","cmd":"node.get","params":{"projectId":"1","taskId":"83b139ba-8636-4260-93d5-108dcf10a412","nodeId":"check"}}
 {"v":1,"id":"n4","ok":true,"result":{"nodeId":"check","index":0,"typeKey":"image.threshold","name":"阈值检测","state":"initialized"}}
-{"v":1,"id":"n5","cmd":"node.rename","params":{"projectId":"1","taskId":"inspect","nodeId":"check","name":"灰度检查"}}
+{"v":1,"id":"n5","cmd":"node.rename","params":{"projectId":"1","taskId":"83b139ba-8636-4260-93d5-108dcf10a412","nodeId":"check","name":"灰度检查"}}
 {"v":1,"id":"n5","ok":true,"result":{}}
-{"v":1,"id":"n6","cmd":"node.move","params":{"projectId":"1","taskId":"inspect","nodeId":"check","index":0}}
+{"v":1,"id":"n6","cmd":"node.move","params":{"projectId":"1","taskId":"83b139ba-8636-4260-93d5-108dcf10a412","nodeId":"check","index":0}}
 {"v":1,"id":"n6","ok":true,"result":{}}
-{"v":1,"id":"n7","cmd":"node.initialize","params":{"projectId":"1","taskId":"inspect","nodeId":"check"}}
+{"v":1,"id":"n7","cmd":"node.initialize","params":{"projectId":"1","taskId":"83b139ba-8636-4260-93d5-108dcf10a412","nodeId":"check"}}
 {"v":1,"id":"n7","ok":true,"result":{}}
-{"v":1,"id":"n8","cmd":"node.release","params":{"projectId":"1","taskId":"inspect","nodeId":"check"}}
+{"v":1,"id":"n8","cmd":"node.release","params":{"projectId":"1","taskId":"83b139ba-8636-4260-93d5-108dcf10a412","nodeId":"check"}}
 {"v":1,"id":"n8","ok":true,"result":{}}
-{"v":1,"id":"n9","cmd":"node.remove","params":{"projectId":"1","taskId":"inspect","nodeId":"check"}}
+{"v":1,"id":"n9","cmd":"node.remove","params":{"projectId":"1","taskId":"83b139ba-8636-4260-93d5-108dcf10a412","nodeId":"check"}}
 {"v":1,"id":"n9","ok":true,"result":{}}
 ```
 
@@ -204,13 +204,13 @@ projectUid 为持久 UUID，projectId 为当前会话句柄。工程允许同名
 空闲时可调用 `node.config.set`，参数为 `projectId`、`taskId`、`nodeId` 和 JSON 对象 `config`，整体替换节点配置。失败保留上一次配置。`node.config.get` 使用前三个参数，返回 `result.config`。示例见 [SW-004](SW-004-系统工具-文本工具.md)。
 
 ```jsonl
-{"v":1,"id":"b1","cmd":"node.bind","params":{"projectId":"1","taskId":"inspect","nodeId":"check","direction":"input","slot":0,"variable":{"scope":"task","taskId":"inspect","variableId":"1"}}}
+{"v":1,"id":"b1","cmd":"node.bind","params":{"projectId":"1","taskId":"83b139ba-8636-4260-93d5-108dcf10a412","nodeId":"check","direction":"input","slot":0,"variable":{"scope":"task","taskId":"83b139ba-8636-4260-93d5-108dcf10a412","variableId":"1"}}}
 {"v":1,"id":"b1","ok":true,"result":{}}
-{"v":1,"id":"b2","cmd":"node.bind","params":{"projectId":"1","taskId":"inspect","nodeId":"check","direction":"output","slot":0,"variable":{"scope":"project","variableId":"1"}}}
+{"v":1,"id":"b2","cmd":"node.bind","params":{"projectId":"1","taskId":"83b139ba-8636-4260-93d5-108dcf10a412","nodeId":"check","direction":"output","slot":0,"variable":{"scope":"project","variableId":"1"}}}
 {"v":1,"id":"b2","ok":true,"result":{}}
-{"v":1,"id":"b3","cmd":"node.bindings","params":{"projectId":"1","taskId":"inspect","nodeId":"check"}}
-{"v":1,"id":"b3","ok":true,"result":{"bindings":[{"direction":"input","slot":0,"variable":{"scope":"task","taskId":"inspect","variableId":"1"}},{"direction":"output","slot":0,"variable":{"scope":"project","variableId":"1"}}]}}
-{"v":1,"id":"b4","cmd":"node.unbind","params":{"projectId":"1","taskId":"inspect","nodeId":"check","direction":"output","slot":0}}
+{"v":1,"id":"b3","cmd":"node.bindings","params":{"projectId":"1","taskId":"83b139ba-8636-4260-93d5-108dcf10a412","nodeId":"check"}}
+{"v":1,"id":"b3","ok":true,"result":{"bindings":[{"direction":"input","slot":0,"variable":{"scope":"task","taskId":"83b139ba-8636-4260-93d5-108dcf10a412","variableId":"1"}},{"direction":"output","slot":0,"variable":{"scope":"project","variableId":"1"}}]}}
+{"v":1,"id":"b4","cmd":"node.unbind","params":{"projectId":"1","taskId":"83b139ba-8636-4260-93d5-108dcf10a412","nodeId":"check","direction":"output","slot":0}}
 {"v":1,"id":"b4","ok":true,"result":{}}
 ```
 
@@ -223,19 +223,19 @@ projectUid 为持久 UUID，projectId 为当前会话句柄。工程允许同名
 ```jsonl
 {"v":1,"id":"v1","cmd":"variable.create","params":{"projectId":"1","scope":"project","name":"matched","type":"Bool","temporary":false,"value":false}}
 {"v":1,"id":"v1","ok":true,"result":{"variableId":"1"}}
-{"v":1,"id":"v2","cmd":"variable.create","params":{"projectId":"1","scope":"task","taskId":"inspect","name":"threshold","type":"Int32","temporary":true,"value":128}}
+{"v":1,"id":"v2","cmd":"variable.create","params":{"projectId":"1","scope":"task","taskId":"83b139ba-8636-4260-93d5-108dcf10a412","name":"threshold","type":"Int32","temporary":true,"value":128}}
 {"v":1,"id":"v2","ok":true,"result":{"variableId":"1"}}
-{"v":1,"id":"v3","cmd":"variable.list","params":{"projectId":"1","scope":"task","taskId":"inspect"}}
+{"v":1,"id":"v3","cmd":"variable.list","params":{"projectId":"1","scope":"task","taskId":"83b139ba-8636-4260-93d5-108dcf10a412"}}
 {"v":1,"id":"v3","ok":true,"result":{"variables":[{"variableId":"1","name":"threshold","type":"Int32","temporary":true}]}}
 {"v":1,"id":"v4","cmd":"variable.get","params":{"projectId":"1","scope":"project","name":"matched"}}
 {"v":1,"id":"v4","ok":true,"result":{"variableId":"1","name":"matched","type":"Bool","temporary":false,"value":true}}
-{"v":1,"id":"v5","cmd":"variable.get","params":{"projectId":"1","scope":"task","taskId":"inspect","variableId":"1"}}
+{"v":1,"id":"v5","cmd":"variable.get","params":{"projectId":"1","scope":"task","taskId":"83b139ba-8636-4260-93d5-108dcf10a412","variableId":"1"}}
 {"v":1,"id":"v5","ok":true,"result":{"variableId":"1","name":"threshold","type":"Int32","temporary":true,"value":140,"initialValue":128}}
 {"v":1,"id":"v6","cmd":"variable.rename","params":{"projectId":"1","scope":"project","variableId":"1","name":"accepted"}}
 {"v":1,"id":"v6","ok":true,"result":{}}
-{"v":1,"id":"v7","cmd":"variable.setValue","params":{"projectId":"1","scope":"task","taskId":"inspect","variableId":"1","value":140}}
+{"v":1,"id":"v7","cmd":"variable.setValue","params":{"projectId":"1","scope":"task","taskId":"83b139ba-8636-4260-93d5-108dcf10a412","variableId":"1","value":140}}
 {"v":1,"id":"v7","ok":true,"result":{}}
-{"v":1,"id":"v8","cmd":"variable.setInitialValue","params":{"projectId":"1","scope":"task","taskId":"inspect","variableId":"1","value":132}}
+{"v":1,"id":"v8","cmd":"variable.setInitialValue","params":{"projectId":"1","scope":"task","taskId":"83b139ba-8636-4260-93d5-108dcf10a412","variableId":"1","value":132}}
 {"v":1,"id":"v8","ok":true,"result":{}}
 {"v":1,"id":"v9","cmd":"variable.remove","params":{"projectId":"1","scope":"project","variableId":"1"}}
 {"v":1,"id":"v9","ok":true,"result":{}}
@@ -283,9 +283,9 @@ projectUid 为持久 UUID，projectId 为当前会话句柄。工程允许同名
 ```jsonl
 {"v":1,"id":"r1","cmd":"project.run","params":{"projectId":"1","mode":"once"}}
 {"v":1,"id":"r1","ok":true,"result":{"runId":"11"}}
-{"v":1,"id":"r2","cmd":"task.run","params":{"projectId":"1","taskId":"inspect","mode":"loop"}}
+{"v":1,"id":"r2","cmd":"task.run","params":{"projectId":"1","taskId":"83b139ba-8636-4260-93d5-108dcf10a412","mode":"loop"}}
 {"v":1,"id":"r2","ok":true,"result":{"runId":"12"}}
-{"v":1,"id":"r3","cmd":"node.run","params":{"projectId":"1","taskId":"inspect","nodeId":"check","mode":"once"}}
+{"v":1,"id":"r3","cmd":"node.run","params":{"projectId":"1","taskId":"83b139ba-8636-4260-93d5-108dcf10a412","nodeId":"check","mode":"once"}}
 {"v":1,"id":"r3","ok":true,"result":{"runId":"13"}}
 ```
 
@@ -295,19 +295,19 @@ projectUid 为持久 UUID，projectId 为当前会话句柄。工程允许同名
 
 ```jsonl
 {"v":1,"id":"r4","cmd":"run.status","params":{"runId":"12"}}
-{"v":1,"id":"r4","ok":true,"result":{"runId":"12","projectId":"1","taskId":"inspect","nodeId":null,"mode":"loop","state":"running","error":null}}
+{"v":1,"id":"r4","ok":true,"result":{"runId":"12","projectId":"1","taskId":"83b139ba-8636-4260-93d5-108dcf10a412","nodeId":null,"mode":"loop","state":"running","error":null}}
 {"v":1,"id":"r5","cmd":"run.stop","params":{"runId":"12"}}
 {"v":1,"id":"r5","ok":true,"result":{"runId":"12","state":"stopping","error":null}}
 {"v":1,"id":"r6","cmd":"run.wait","params":{"runId":"12","timeoutMs":3000}}
 {"v":1,"id":"r6","ok":true,"result":{"runId":"12","state":"stopped","timedOut":false,"error":null}}
 {"v":1,"id":"r7","cmd":"run.latest","params":{}}
-{"v":1,"id":"r7","ok":true,"result":{"run":{"runId":"13","projectId":"1","taskId":"inspect","nodeId":"check","mode":"once","state":"failed","error":{"code":"RUN_FAILED","message":"节点初始化失败","details":{"taskId":"inspect","nodeId":"check"}}}}}
+{"v":1,"id":"r7","ok":true,"result":{"run":{"runId":"13","projectId":"1","taskId":"83b139ba-8636-4260-93d5-108dcf10a412","nodeId":"check","mode":"once","state":"failed","error":{"code":"RUN_FAILED","message":"节点初始化失败","details":{"taskId":"83b139ba-8636-4260-93d5-108dcf10a412","nodeId":"check"}}}}}
 {"v":1,"id":"r8","cmd":"run.wait","params":{"runId":"11","timeoutMs":3000}}
 {"v":1,"id":"r8","ok":true,"result":{"runId":"11","state":"succeeded","timedOut":false,"error":null}}
 {"v":1,"id":"r9","cmd":"run.wait","params":{"runId":"12","timeoutMs":0}}
 {"v":1,"id":"r9","ok":true,"result":{"runId":"12","state":"running","timedOut":true,"error":null}}
 {"v":1,"id":"r10","cmd":"run.stop","params":{"runId":"13"}}
-{"v":1,"id":"r10","ok":true,"result":{"runId":"13","state":"failed","error":{"code":"RUN_FAILED","message":"节点初始化失败","details":{"taskId":"inspect","nodeId":"check"}}}}
+{"v":1,"id":"r10","ok":true,"result":{"runId":"13","state":"failed","error":{"code":"RUN_FAILED","message":"节点初始化失败","details":{"taskId":"83b139ba-8636-4260-93d5-108dcf10a412","nodeId":"check"}}}}
 ```
 
 - `run.status` 返回目标而非执行游标：工程级 `taskId,nodeId` 都为 `null`，任务级仅 `nodeId:null`。`run.latest` 返回本进程最近受理的记录，无记录时 `run:null`。保留活动记录和最近 100 条终态记录，未知或已淘汰的 ID 报 `NOT_FOUND`。关闭工程后历史记录仍是值副本。

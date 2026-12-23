@@ -61,6 +61,7 @@ void closeSocket(Socket socket) {
 #endif
 }
 
+// send 可能只接受部分字节。部分发送成功后仍需继续发送余下内容，直到整条回复写完。
 bool sendAll(Socket socket, const std::string& text) {
     std::size_t sent = 0;
     while (sent < text.size()) {
@@ -192,6 +193,7 @@ int main() {
                 Socket incoming = accept(listener, nullptr, nullptr);
                 if (incoming != invalidSocket) {
                     if (client != invalidSocket) {
+                        // 额外连接只收到忙碌提示，不向当前会话的解析缓冲区写入任何数据。
                         sendAll(incoming, protocol.busyReply());
                         closeSocket(incoming);
 #ifdef VISUALINSPECTION_BUILD_VILOG
@@ -215,6 +217,7 @@ int main() {
                     if (logger) VI_LOG_INFO(*logger, "控制连接已断开");
 #endif
                 } else {
+                    // 按 recv 返回的实际字节数交给协议层，半帧可能没有回复，多帧可能一次产生多条回复。
                     for (const auto& reply : protocol.feed(std::string_view(chunk, static_cast<std::size_t>(received)))) {
                         if (!sendAll(client, reply)) {
                             disconnectClient();
@@ -227,6 +230,7 @@ int main() {
                 }
             }
             if (client != invalidSocket) {
+                // 等待中的请求可能在客户端不再发送数据时完成，因此轮询放在接收分支之外。
                 for (const auto& reply : protocol.poll()) {
                     if (!sendAll(client, reply)) {
                         disconnectClient();

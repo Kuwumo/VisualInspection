@@ -62,7 +62,8 @@ public:
     void setMetadata(std::uint64_t projectId, std::string key, VIMetadataValue value);
     void removeMetadata(std::uint64_t projectId, const std::string& key);
 
-    void createTask(std::uint64_t projectId, std::string taskId);
+    // 返回系统生成的任务 UUID，后续操作只接受此标识。名称允许重复。
+    std::string createTask(std::uint64_t projectId, std::string name);
     std::vector<VITaskView> listTasks(std::uint64_t projectId) const;
     VITaskView task(std::uint64_t projectId, const std::string& taskId) const;
     void moveTask(std::uint64_t projectId, const std::string& taskId, std::size_t index);
