@@ -129,7 +129,11 @@ void run() {
 
 配置每秒检查一次。初始化失败会抛出异常。运行期间遇到无效配置或无法打开新日志文件时，当前配置继续生效，错误输出到标准错误流。
 
-本项目采用 MIT 许可证，全文见 LICENSE。
+## 项目许可
+
+VisualInspection 的自有代码和文档采用 [MIT + NO CLAUDE License（MITNC-1.0）](LICENSE)，SPDX 标识为 `LicenseRef-MITNC-1.0`。该许可证允许一般商业使用，对 Anthropic 及许可证界定的相关方设有限制。具体授权范围以 [LICENSE](LICENSE) 为准。
+
+第三方依赖保留各自的许可证。发行包中的许可文件位于 `licenses/` 目录。
 
 ## JSON 依赖
 
